@@ -15,7 +15,7 @@ use jiff::ZonedDateTime;
 use serde::{Deserialize, Serialize};
 
 use crate::config::SubscriptionConfig;
-use detect::{detect_and_parse, UnsupportedNode};
+use detect::detect_and_parse;
 use fetch::fetch_subscription;
 pub use fetch::FetchOptions;
 use model::Node;
@@ -47,7 +47,7 @@ pub struct SubscriptionRuntime {
     #[serde(default)]
     pub source_url_hash: Option<String>,
     pub nodes: Vec<Node>,
-    pub unsupported: Vec<UnsupportedNode>,
+    pub unsupported_count: usize,
     pub last_updated: Option<String>,
     pub error: Option<String>,
     pub stale: bool,
@@ -75,7 +75,7 @@ pub async fn refresh_one(
                 source_url_hash: Some(cache::url_hash(&config.url)),
                 config,
                 nodes: outcome.nodes,
-                unsupported: outcome.unsupported,
+                unsupported_count: outcome.unsupported.len(),
                 last_updated: Some(
                     ZonedDateTime::now()
                         .strftime("%Y-%m-%d %H:%M:%S")
@@ -107,7 +107,7 @@ fn failed_runtime(
                 config,
                 source_url_hash,
                 nodes,
-                unsupported: previous.unsupported.clone(),
+                unsupported_count: previous.unsupported_count,
                 last_updated: previous.last_updated.clone(),
                 error: Some(error),
                 stale: true,
@@ -117,7 +117,7 @@ fn failed_runtime(
             config,
             source_url_hash: None,
             nodes: Vec::new(),
-            unsupported: Vec::new(),
+            unsupported_count: 0,
             last_updated: None,
             error: Some(error),
             stale: false,
@@ -251,7 +251,7 @@ mod tests {
             },
             source_url_hash: Some(cache::url_hash("https://example.com/sub")),
             nodes,
-            unsupported: Vec::new(),
+            unsupported_count: 0,
             last_updated: None,
             error: None,
             stale: false,

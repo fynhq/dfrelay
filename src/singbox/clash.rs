@@ -59,7 +59,6 @@ pub struct MetricsSnapshot {
     #[serde(default)]
     pub total_connections: usize,
     pub selection: ProxySelection,
-    pub node_delays: HashMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Default)]

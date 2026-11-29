@@ -53,7 +53,7 @@ impl App {
             self.notify(self.text().msg_rollback_unavailable);
             return;
         }
-        self.ui_state.rollback_confirm = true;
+        self.ui_state.confirm = ConfirmAction::Rollback;
         self.ui_state.message = None;
     }
 

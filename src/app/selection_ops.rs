@@ -1,0 +1,191 @@
+use super::*;
+
+impl App {
+    pub(super) fn spawn_selection_put(
+        &mut self,
+        target: String,
+        label: String,
+        retry: bool,
+        notice: Option<SelectionNotice>,
+    ) {
+        let Some(proxy) = self.proxy_runtime.proxy.as_ref() else {
+            return;
+        };
+        let client = ClashClient::new(proxy.clash.port, proxy.clash.secret.clone());
+        let generation = self
+            .selection_state
+            .selection_generation
+            .load(Ordering::Relaxed);
+        let token = self.selection_state.selection_generation.clone();
+        let tx = self.events_tx.clone();
+        self.spawn_guarded(BackgroundTask::Selection, async move {
+            let retries = if retry { 19 } else { 0 };
+            match select_with_generation(client, &target, &token, generation, retries).await {
+                Some(Ok(())) => {
+                    match notice {
+                        Some(SelectionNotice::Node) => {
+                            let _ = tx.send(AppEvent::NodeSelected(target));
+                        }
+                        Some(SelectionNotice::Auto) => {
+                            let _ = tx.send(AppEvent::AutoSelected);
+                        }
+                        None => {}
+                    }
+                    let _ = tx.send(AppEvent::Info(label));
+                    let _ = tx.send(AppEvent::SelectionApplied);
+                }
+                Some(Err(err)) => {
+                    let _ = tx.send(AppEvent::Error(err.to_string()));
+                }
+                None => {}
+            }
+        });
+    }
+
+    pub(super) fn select_node(&mut self) {
+        let Some(node) = self
+            .metrics_state
+            .nodes
+            .get(self.ui_state.selected)
+            .cloned()
+        else {
+            return;
+        };
+        if self.proxy_busy() {
+            self.ui_state.last_error = Some(self.text().msg_proxy_busy.to_string());
+            return;
+        }
+        if self.proxy_runtime.proxy.is_none() {
+            self.selection_state.preferred_node = Some(node.tag.clone());
+            self.selection_state.pending_selection = Some(PendingSelection::Node(node.tag.clone()));
+            self.notify(format!(
+                "{}: {}",
+                self.text().msg_node_selected_pending,
+                node.name
+            ));
+            return;
+        }
+        self.selection_state
+            .selection_generation
+            .fetch_add(1, Ordering::Relaxed);
+        if !self.proxy_runtime.proxy_node_tags.is_empty()
+            && !self.proxy_runtime.proxy_node_tags.contains(&node.tag)
+        {
+            self.selection_state.preferred_node = Some(node.tag.clone());
+            self.selection_state.pending_selection = None;
+            let restarting = self.auto_restart_after_change();
+            self.notify(if restarting {
+                self.text().msg_node_switching
+            } else {
+                self.text().msg_node_not_in_runtime
+            });
+            return;
+        }
+        let tag = node.tag.clone();
+        let name = node.name.clone();
+        self.selection_state.pending_selection = None;
+        self.invalidate_health_tasks();
+        self.request_metrics_refresh();
+        self.notify(format!("{}: {name}", self.text().msg_node_selected));
+        let label = format!("{}: {name}", self.text().msg_node_selected);
+        self.spawn_selection_put(tag, label, false, Some(SelectionNotice::Node));
+    }
+
+    pub(super) fn apply_pending_selection(&mut self) {
+        let Some(pending) = self.selection_state.pending_selection.take() else {
+            return;
+        };
+        let (target, label, notice) = match pending {
+            PendingSelection::Auto => {
+                let Some(mut target) = self.auto_selection_target() else {
+                    let message = self.text().no_matching_nodes.to_string();
+                    let _ = self.events_tx.send(AppEvent::Error(message));
+                    return;
+                };
+                if target == tags::AUTO && !self.proxy_runtime.runtime_has_auto {
+                    target = self
+                        .auto_candidate_tags()
+                        .first()
+                        .cloned()
+                        .unwrap_or(target);
+                }
+                (
+                    target,
+                    self.text().msg_auto_enabled.to_string(),
+                    SelectionNotice::Auto,
+                )
+            }
+            PendingSelection::Node(tag) => {
+                let name = self
+                    .metrics_state
+                    .nodes
+                    .iter()
+                    .find(|node| node.tag == tag)
+                    .map(|node| node.name.clone())
+                    .unwrap_or_else(|| tag.clone());
+                (
+                    tag,
+                    format!("{}: {name}", self.text().msg_node_selected),
+                    SelectionNotice::Node,
+                )
+            }
+        };
+        self.request_metrics_refresh();
+        self.spawn_selection_put(target, label, true, Some(notice));
+    }
+
+    pub(super) fn auto_candidate_tags(&self) -> Vec<String> {
+        crate::selection::filter_node_tags(
+            &self.metrics_state.nodes,
+            &self.config.keywords_include,
+            &self.config.keywords_exclude,
+        )
+    }
+
+    fn auto_selection_target(&self) -> Option<String> {
+        let filtered = self.auto_candidate_tags();
+        if filtered.len() >= 2 {
+            Some(tags::AUTO.to_string())
+        } else {
+            filtered.first().cloned()
+        }
+    }
+
+    pub(super) fn select_node_auto(&mut self) {
+        if self.proxy_busy() {
+            self.ui_state.last_error = Some(self.text().msg_proxy_busy.to_string());
+            return;
+        }
+        if self.proxy_runtime.proxy.is_none() {
+            self.selection_state.preferred_node = None;
+            self.selection_state.pending_selection = Some(PendingSelection::Auto);
+            self.notify(self.text().msg_auto_pending);
+            return;
+        }
+        self.selection_state
+            .selection_generation
+            .fetch_add(1, Ordering::Relaxed);
+        let Some(target) = self.auto_selection_target() else {
+            self.ui_state.last_error = Some(self.text().no_matching_nodes.to_string());
+            return;
+        };
+        if target == tags::AUTO && !self.proxy_runtime.runtime_has_auto {
+            self.selection_state.preferred_node = None;
+            self.selection_state.pending_selection = Some(PendingSelection::Auto);
+            if self.auto_restart_after_change() {
+                self.notify(self.text().msg_auto_restarting);
+            } else {
+                self.selection_state.pending_selection = None;
+            }
+            return;
+        }
+        if self.proxy_runtime.proxy.is_none() {
+            return;
+        }
+        self.selection_state.pending_selection = None;
+        self.invalidate_health_tasks();
+        self.request_metrics_refresh();
+        let label = self.text().msg_auto_enabled.to_string();
+        self.spawn_selection_put(target, label, false, Some(SelectionNotice::Auto));
+    }
+}

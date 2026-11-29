@@ -9,7 +9,7 @@ use crate::logging::{LogLevel, LogLine, LogSource, LogTimestamp};
 use crate::service::ServiceIdentity;
 use crate::singbox::clash::MetricsSnapshot;
 use crate::singbox::tags;
-use crate::state::{Overlay, Page, ProxyStatus, SetupState};
+use crate::state::{Overlay, Page, ProxyStatus, SettingsItem, SetupState};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeView {
@@ -113,15 +113,12 @@ pub struct View {
     #[serde(default)]
     pub node_count: usize,
     pub auto_tags: HashSet<String>,
-    pub auto_candidates: usize,
     pub subscriptions: Vec<SubscriptionView>,
     #[serde(default)]
     pub subscription_apply_pending: Option<SubscriptionApplyView>,
     pub selected: usize,
     pub preferred_node: Option<String>,
     pub metrics: MetricsSnapshot,
-    #[serde(default)]
-    pub connection_count: usize,
     pub node_delays: HashMap<String, u64>,
     pub delay_testing: HashSet<String>,
     pub up_speed: f64,
@@ -168,6 +165,63 @@ impl View {
         match self.config.language {
             Lang::Zh => "中文",
             Lang::En => "English",
+        }
+    }
+
+    pub fn binary_status_text(&self) -> String {
+        match self.binary_status {
+            BinaryStatus::NotInstalled => self.text().setup_not_installed.to_string(),
+            BinaryStatus::Installed => self.text().settings_binary_installed.to_string(),
+            BinaryStatus::UpgradeAvailable => self.text().settings_binary_upgrade.to_string(),
+        }
+    }
+
+    pub fn setting_value(&self, item: SettingsItem) -> String {
+        let text = self.text();
+        let on_off = |value: bool| {
+            if value {
+                text.common_on
+            } else {
+                text.common_off
+            }
+        };
+        match item {
+            SettingsItem::Language => self.language_label().to_string(),
+            SettingsItem::Port => self.config.port.to_string(),
+            SettingsItem::AllowLan => on_off(self.config.allow_lan).to_string(),
+            SettingsItem::LanAuth => {
+                let username = if self.config.lan_username.is_empty() {
+                    text.settings_unset.to_string()
+                } else {
+                    self.config.lan_username.clone()
+                };
+                let password = if self.lan_password_set {
+                    text.settings_set.to_string()
+                } else {
+                    text.settings_unset.to_string()
+                };
+                format!("{username} / {password}")
+            }
+            SettingsItem::DnsServers => self.config.dns_servers.join(", "),
+            SettingsItem::TestUrl => self.config.test_url.clone(),
+            SettingsItem::KeywordsInclude => {
+                if self.config.keywords_include.is_empty() {
+                    text.settings_keywords_all.to_string()
+                } else {
+                    self.config.keywords_include.join(", ")
+                }
+            }
+            SettingsItem::KeywordsExclude => {
+                if self.config.keywords_exclude.is_empty() {
+                    text.settings_keywords_none.to_string()
+                } else {
+                    self.config.keywords_exclude.join(", ")
+                }
+            }
+            SettingsItem::AppLogLevel => self.config.app_log_level.label().to_string(),
+            SettingsItem::BinaryInfo => self.binary_status_text(),
+            SettingsItem::ConfigPath => self.config_path.clone(),
+            SettingsItem::LogFile => self.log_file.display().to_string(),
         }
     }
 

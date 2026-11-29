@@ -156,7 +156,10 @@ fn render_header(
     };
     let current = view.current_node().unwrap_or(text.no_nodes);
     let prefix = format!("{}: ", text.nodes_title);
-    let middle = format!("   {}: {}", text.connections, view.connection_count);
+    let middle = format!(
+        "   {}: {}",
+        text.connections, view.metrics.total_connections
+    );
     let api_suffix = if view.metrics_stale {
         format!(" · {}", text.msg_clash_api_unknown)
     } else {
@@ -272,14 +275,6 @@ fn binary_version_text(version: Option<&str>) -> Option<String> {
             format!("v{version}")
         }
     })
-}
-
-fn binary_status_text(view: &View) -> String {
-    match view.binary_status {
-        BinaryStatus::NotInstalled => view.text().setup_not_installed.to_string(),
-        BinaryStatus::Installed => view.text().settings_binary_installed.to_string(),
-        BinaryStatus::UpgradeAvailable => view.text().settings_binary_upgrade.to_string(),
-    }
 }
 
 fn dashboard_lines(view: &View, width: usize) -> Vec<Line<'static>> {
@@ -406,7 +401,7 @@ fn render_nodes(frame: &mut Frame, view: &View, area: ratatui::layout::Rect, tic
         "{}  {} {}/{}",
         text.nodes_title,
         text.nodes_auto_candidates,
-        view.auto_candidates,
+        view.auto_tags.len(),
         view.nodes.len()
     ));
     if view.nodes.is_empty() {
@@ -868,53 +863,11 @@ fn render_settings(frame: &mut Frame, view: &View, area: ratatui::layout::Rect, 
 }
 
 fn setting_content(view: &View, item: SettingsItem) -> (&'static str, String, bool) {
-    let text = view.text();
-    let on_off = |value: bool| {
-        if value {
-            text.common_on
-        } else {
-            text.common_off
-        }
-    };
-    let value = match item {
-        SettingsItem::Language => view.language_label().to_string(),
-        SettingsItem::Port => view.config.port.to_string(),
-        SettingsItem::AllowLan => on_off(view.config.allow_lan).to_string(),
-        SettingsItem::LanAuth => {
-            let username = if view.config.lan_username.is_empty() {
-                text.settings_unset.to_string()
-            } else {
-                view.config.lan_username.clone()
-            };
-            let password = if view.lan_password_set {
-                text.settings_set.to_string()
-            } else {
-                text.settings_unset.to_string()
-            };
-            format!("{username} / {password}")
-        }
-        SettingsItem::DnsServers => view.config.dns_servers.join(", "),
-        SettingsItem::TestUrl => view.config.test_url.clone(),
-        SettingsItem::KeywordsInclude => {
-            if view.config.keywords_include.is_empty() {
-                text.settings_keywords_all.to_string()
-            } else {
-                view.config.keywords_include.join(", ")
-            }
-        }
-        SettingsItem::KeywordsExclude => {
-            if view.config.keywords_exclude.is_empty() {
-                text.settings_keywords_none.to_string()
-            } else {
-                view.config.keywords_exclude.join(", ")
-            }
-        }
-        SettingsItem::AppLogLevel => view.config.app_log_level.label().to_string(),
-        SettingsItem::BinaryInfo => binary_status_text(view),
-        SettingsItem::ConfigPath => view.config_path.clone(),
-        SettingsItem::LogFile => view.log_file.display().to_string(),
-    };
-    (item.label(text), value, item.read_only())
+    (
+        item.label(view.text()),
+        view.setting_value(item),
+        item.read_only(),
+    )
 }
 
 fn settings_lines(
@@ -1057,7 +1010,7 @@ fn setup_content_lines(
             .unwrap_or_else(|| "—".to_string());
         rows.push((text.setup_previous_version, previous));
     }
-    rows.push((text.setup_status, binary_status_text(view)));
+    rows.push((text.setup_status, view.binary_status_text()));
     rows.push((
         text.settings_singbox_log_level,
         view.config.singbox_log_level.label().to_string(),

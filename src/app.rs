@@ -17,7 +17,7 @@ use crate::ipc::{self, ServerMsg};
 use crate::logging::{LogLevel, LogSource, LogTimestamp, Logger};
 use crate::netinfo;
 use crate::service::ServiceIdentity;
-use crate::singbox::binary::{is_newer_version, BinaryManager, BinaryMetadata};
+use crate::singbox::binary::{BinaryManager, BinaryMetadata};
 use crate::singbox::clash::{
     ClashClient, ClashError, ConnectionsSnapshot, MetricsSnapshot, ProxiesSnapshot,
 };
@@ -30,18 +30,22 @@ use crate::state::{
 use crate::subscription::model::Node;
 use crate::subscription::{self, merge_nodes, FetchOptions, SubscriptionRuntime};
 use crate::text::{sanitize_display, sanitize_owned};
-use crate::view::{BinaryStatus, ConfigView, DaemonStatus, View};
+use crate::view::DaemonStatus;
 
 mod binary_state;
 mod health;
 mod keys;
+mod metrics;
 mod metrics_state;
 mod proxy;
 mod quality;
+mod selection_ops;
 mod selection_state;
+mod startup;
 mod subscriptions;
 mod ui_state;
 mod updates;
+mod view_snapshot;
 
 use binary_state::BinaryState;
 use health::HealthState;
@@ -50,7 +54,8 @@ use proxy::{ProxyRuntime, StartPlan};
 use quality::QualityBook;
 use selection_state::{PendingSelection, SelectionState};
 use subscriptions::SubscriptionState;
-use ui_state::{NodeSort, UiState};
+pub(crate) use ui_state::ConfirmAction;
+use ui_state::{NodeSort, PageCursor, UiState};
 
 const MAX_RESTART_ATTEMPTS: u32 = 5;
 const RESTART_DELAYS: [u64; MAX_RESTART_ATTEMPTS as usize] = [1, 2, 5, 10, 30];
@@ -448,7 +453,9 @@ impl App {
         if matches!(self.ui_state.overlay, Some(Overlay::Setup { .. })) {
             self.binary_state.setup.pending_install = None;
             self.binary_state.setup.message = None;
-            self.ui_state.rollback_confirm = false;
+            if self.ui_state.confirm == ConfirmAction::Rollback {
+                self.ui_state.confirm = ConfirmAction::None;
+            }
         }
         self.ui_state.overlay = None;
         self.ui_state.log_detail_max_scroll = 0;
@@ -555,166 +562,6 @@ impl App {
 
     pub fn text(&self) -> &'static Text {
         self.config.language.text()
-    }
-
-    pub fn view(&self) -> View {
-        let toast = self
-            .ui_state
-            .message
-            .clone()
-            .filter(|_| {
-                self.ui_state
-                    .message_at
-                    .is_none_or(|at| at.elapsed() < TOAST_TTL)
-            })
-            .map(crate::text::sanitize_owned);
-        let show_nodes = self.ui_state.page == Page::Nodes;
-        let filtered = if show_nodes {
-            self.auto_candidate_tags()
-        } else {
-            Vec::new()
-        };
-        let connection_count = self.metrics_state.metrics.total_connections;
-        let metrics = MetricsSnapshot {
-            upload_total: self.metrics_state.metrics.upload_total,
-            download_total: self.metrics_state.metrics.download_total,
-            connections: if self.ui_state.page == Page::Connections {
-                self.metrics_state.metrics.connections.clone()
-            } else {
-                Vec::new()
-            },
-            total_connections: connection_count,
-            selection: self.metrics_state.metrics.selection.clone(),
-            node_delays: HashMap::new(),
-        };
-        let lan_password_set = !self.config.lan_password.is_empty();
-        let config = ConfigView::from_config(&self.config);
-        let binary_status = if !self.binary_state.binary_installed {
-            BinaryStatus::NotInstalled
-        } else if let (Some(latest), Some(current)) = (
-            self.binary_state.latest_binary_version.as_deref(),
-            self.binary_state.binary_version.as_deref(),
-        ) {
-            if is_newer_version(latest, current) {
-                BinaryStatus::UpgradeAvailable
-            } else {
-                BinaryStatus::Installed
-            }
-        } else {
-            BinaryStatus::Installed
-        };
-        let tab_page = match self.ui_state.page {
-            Page::Help => self.ui_state.help_return.unwrap_or(Page::Dashboard),
-            _ => self.ui_state.page,
-        };
-        View {
-            config,
-            lan_password_set,
-            page: self.ui_state.page,
-            tab_page,
-            dashboard_scroll: self.ui_state.dashboard_scroll,
-            status: self.proxy_runtime.status.clone(),
-            metrics_stale: self.proxy_runtime.status == ProxyStatus::Running
-                && self.proxy_runtime.proxy.is_some()
-                && !self.metrics_api_fresh(),
-            nodes: if show_nodes {
-                self.metrics_state
-                    .nodes
-                    .iter()
-                    .map(|node| crate::view::NodeView {
-                        tag: node.tag.clone(),
-                        name: sanitize_owned(node.name.clone()),
-                        source: sanitize_owned(node.source.clone()),
-                        protocol: sanitize_owned(node.protocol.clone()),
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            },
-            node_count: self.metrics_state.nodes.len(),
-            auto_tags: filtered.iter().cloned().collect(),
-            auto_candidates: filtered.len(),
-            subscriptions: self
-                .subscription_state
-                .subscriptions
-                .iter()
-                .map(|runtime| crate::view::SubscriptionView {
-                    name: sanitize_owned(runtime.config.name.clone()),
-                    url: sanitize_owned(subscription::redact_url(&runtime.config.url)),
-                    enabled: runtime.config.enabled,
-                    node_count: runtime.nodes.len(),
-                    unsupported_count: runtime.unsupported.len(),
-                    last_updated: runtime.last_updated.clone(),
-                    error: runtime.error.clone().map(sanitize_owned),
-                    stale: runtime.stale,
-                })
-                .collect(),
-            subscription_apply_pending: self.subscription_state.pending_refresh_apply.as_ref().map(
-                |pending| crate::view::SubscriptionApplyView {
-                    added: pending.diff.added,
-                    removed: pending.diff.removed,
-                    auto_changed: pending.diff.auto_changed,
-                },
-            ),
-            selected: self.ui_state.selected,
-            preferred_node: self.selection_state.preferred_node.clone(),
-            metrics,
-            connection_count,
-            node_delays: self.metrics_state.node_delays.clone(),
-            delay_testing: self.metrics_state.delay_testing.clone(),
-            up_speed: self.metrics_state.up_speed,
-            down_speed: self.metrics_state.down_speed,
-            local_ips: self.metrics_state.local_ips.clone(),
-            proxy_ips: self.metrics_state.proxy_ips.clone(),
-            binary_version: self.binary_state.binary_version.clone().map(sanitize_owned),
-            binary_verified: self.binary_state.binary_verified,
-            binary_status,
-            latest_binary_version: self
-                .binary_state
-                .latest_binary_version
-                .clone()
-                .map(sanitize_owned),
-            previous_binary_available: self.binary_state.previous_binary_available,
-            previous_binary_version: self
-                .binary_state
-                .previous_binary_version
-                .clone()
-                .map(sanitize_owned),
-            setup: {
-                let mut setup = self.binary_state.setup.clone();
-                setup.message = setup.message.map(sanitize_owned);
-                for candidate in &mut setup.candidates {
-                    candidate.label = sanitize_owned(std::mem::take(&mut candidate.label));
-                }
-                setup
-            },
-            overlay: self.ui_state.overlay.clone(),
-            subscription_delete: self.ui_state.subscription_delete.is_some(),
-            log_source: self.ui_state.log_source,
-            log_filter: self.ui_state.log_filter,
-            log_follow: self.ui_state.log_follow,
-            log_timestamp: self.ui_state.log_timestamp,
-            logs: if self.ui_state.page == Page::Logs {
-                self.log_lines()
-            } else {
-                Vec::new()
-            },
-            log_file: self.logger.current_file(),
-            last_error: self.ui_state.last_error.clone().map(sanitize_owned),
-            toast,
-            restart_confirm: self.ui_state.restart_confirm,
-            rollback_confirm: self.ui_state.rollback_confirm,
-            restart_in_progress: self.proxy_runtime.restart_in_progress,
-            quitting: self.should_quit,
-            help_scroll: self.ui_state.help_scroll,
-            binary_path: self.paths.binary().display().to_string(),
-            config_path: self.paths.config_file.display().to_string(),
-            inbox_path: self.paths.inbox_dir.display().to_string(),
-            uptime: self.uptime(),
-            listen: self.listen_addresses(),
-            current_node: self.current_node(),
-            selection_mode_auto: self.selection_mode_auto(),
-        }
     }
 
     pub async fn run_daemon(
@@ -839,7 +686,7 @@ impl App {
         match event {
             AppEvent::Key(key) => {
                 self.handle_key(key);
-                self.remember_connection_cursor();
+                self.remember_cursor();
             }
             AppEvent::BackgroundPanic { task, message } => {
                 self.on_background_panic(task, message);
@@ -1148,7 +995,9 @@ impl App {
                 self.proxy_runtime.restart_attempts = 0;
                 self.proxy_runtime.restart_at = None;
                 self.proxy_runtime.stable_reset_at = None;
-                self.ui_state.restart_confirm = false;
+                if self.ui_state.confirm == ConfirmAction::Restart {
+                    self.ui_state.confirm = ConfirmAction::None;
+                }
                 self.reset_metrics();
                 let restart_plan = if self.proxy_runtime.restart_after_stop {
                     self.proxy_runtime.pending_restart_plan.take()
@@ -1558,7 +1407,9 @@ impl App {
             }
             AppEvent::RollbackDone(result) => {
                 self.binary_state.setup.rollback_in_flight = false;
-                self.ui_state.rollback_confirm = false;
+                if self.ui_state.confirm == ConfirmAction::Rollback {
+                    self.ui_state.confirm = ConfirmAction::None;
+                }
                 match result {
                     Ok(metadata) => {
                         self.apply_binary_metadata(&metadata);
@@ -1614,7 +1465,7 @@ impl App {
                             self.ui_state.selected = self.log_count().saturating_sub(1);
                         }
                         self.sort_nodes_if_visible();
-                        self.remember_connection_cursor();
+                        self.remember_cursor();
                         self.broadcast_view();
                     }
                 }
@@ -1677,128 +1528,6 @@ impl App {
             version: crate::version::DISPLAY.to_string(),
         };
         let _ = client.tx.try_send(ServerMsg::Status(Box::new(status)));
-    }
-
-    fn ack_pending_start(&mut self, ok: bool, message: impl Into<String>) {
-        if let Some(client_id) = self.selection_state.pending_start.take() {
-            self.ack(client_id, ok, message);
-        }
-    }
-
-    fn handle_start_request(&mut self, client_id: Option<u64>) {
-        if let Some(client_id) = client_id {
-            if !self.clients.contains_key(&client_id) {
-                return;
-            }
-        }
-        if self.proxy_runtime.status == ProxyStatus::Running {
-            if let Some(client_id) = client_id {
-                self.ack(client_id, true, "proxy is already running");
-            } else {
-                self.selection_state.pending_auto_start = false;
-            }
-            return;
-        }
-        if self.proxy_busy() {
-            if let Some(client_id) = client_id {
-                self.ack(client_id, false, "proxy state is changing");
-            }
-            return;
-        }
-        if self.setup_busy() {
-            if let Some(client_id) = client_id {
-                self.ack(client_id, false, "binary setup is in progress");
-            }
-            return;
-        }
-        if self.metrics_state.nodes.is_empty() {
-            if let Some(client_id) = client_id {
-                self.selection_state.pending_start = Some(client_id);
-            } else {
-                self.selection_state.pending_auto_start = true;
-            }
-            if self.subscription_state.refreshing_subscriptions {
-                return;
-            }
-            if self.config.enabled_subscriptions().next().is_some() {
-                self.refresh_subscriptions();
-                return;
-            }
-            self.ack_pending_start(false, "no nodes available");
-            self.selection_state.pending_auto_start = false;
-            if client_id.is_none() {
-                self.ui_state.last_error = Some(self.text().no_nodes.to_string());
-                self.logger
-                    .app(LogLevel::Warn, "auto-start: no nodes available");
-            }
-            return;
-        }
-        match self.start_proxy() {
-            Ok(()) => {
-                self.selection_state.pending_auto_start = false;
-                if let Some(client_id) = client_id {
-                    self.selection_state.pending_start = Some(client_id);
-                } else {
-                    self.logger
-                        .app(LogLevel::Info, "auto-start: starting proxy");
-                }
-            }
-            Err(err) => {
-                self.selection_state.pending_auto_start = false;
-                if let Some(client_id) = client_id {
-                    self.ack(client_id, false, err);
-                } else {
-                    self.logger
-                        .app(LogLevel::Warn, format!("auto-start: {err}"));
-                }
-            }
-        }
-    }
-
-    fn retry_pending_start(&mut self) {
-        let has_client = self.selection_state.pending_start.is_some();
-        let has_auto = self.selection_state.pending_auto_start;
-        if !has_client && !has_auto {
-            return;
-        }
-        if self.proxy_runtime.status == ProxyStatus::Running || self.proxy_runtime.proxy.is_some() {
-            self.selection_state.pending_auto_start = false;
-            self.ack_pending_start(true, "proxy is already running");
-            return;
-        }
-        if self.metrics_state.nodes.is_empty() {
-            if self.subscription_state.refreshing_subscriptions {
-                return;
-            }
-            self.ack_pending_start(false, "no nodes available");
-            self.selection_state.pending_auto_start = false;
-            if has_auto && self.ui_state.last_error.is_none() {
-                self.ui_state.last_error = Some(self.text().no_nodes.to_string());
-                self.logger
-                    .app(LogLevel::Warn, "auto-start: no nodes available");
-            }
-            return;
-        }
-        if self.proxy_busy() {
-            return;
-        }
-        if self.setup_busy() {
-            return;
-        }
-        match self.start_proxy() {
-            Ok(()) => {
-                self.selection_state.pending_auto_start = false;
-            }
-            Err(err) => {
-                self.selection_state.pending_auto_start = false;
-                if has_client {
-                    self.ack_pending_start(false, err);
-                } else {
-                    self.logger
-                        .app(LogLevel::Warn, format!("auto-start: {err}"));
-                }
-            }
-        }
     }
 
     fn broadcast(&self, message: ServerMsg) {
@@ -1931,9 +1660,6 @@ impl App {
 
     fn publish_view(&mut self) {
         if self.has_viewer() {
-            if self.ui_state.page == Page::Nodes {
-                self.refresh_auto_tags_cache();
-            }
             self.broadcast_view();
         }
     }
@@ -2028,172 +1754,8 @@ impl App {
             self.notify(self.text().msg_proxy_not_running);
             return;
         }
-        self.ui_state.restart_confirm = true;
+        self.ui_state.confirm = ConfirmAction::Restart;
         self.ui_state.message = None;
-    }
-
-    fn start_metrics(&mut self, epoch: u64, port: u16, secret: String) {
-        if let Some(task) = self.proxy_runtime.metrics_task.take() {
-            task.abort();
-        }
-        let tx = self.events_tx.clone();
-        let client = ClashClient::new(port, secret);
-        self.logger.app(
-            LogLevel::Info,
-            format!("{}: {}", self.text().msg_clash_api, client.base_url()),
-        );
-        let clash_api_label = self.text().msg_clash_api;
-        let viewer_active = self.metrics_state.viewer_active.clone();
-        let metrics_wake = self.metrics_state.metrics_wake.clone();
-        let proxies_refresh = self.metrics_state.proxies_refresh.clone();
-        self.proxy_runtime.metrics_task = Some(self.spawn_guarded_handle(
-            BackgroundTask::Metrics,
-            async move {
-                let mut next_proxies = Instant::now();
-                let mut last_connection_error: Option<String> = None;
-                let mut last_proxy_error: Option<String> = None;
-                loop {
-                    let mut interval = Duration::from_secs(1);
-                    match client.connections().await {
-                        Ok(snapshot) => {
-                            last_connection_error = None;
-                            if snapshot.total_connections == 0
-                                && !viewer_active.load(Ordering::Relaxed)
-                            {
-                                interval = IDLE_METRICS_INTERVAL;
-                            }
-                            if tx.send(AppEvent::Connections { epoch, snapshot }).is_err() {
-                                break;
-                            }
-                        }
-                        Err(err) => {
-                            report_clash_error(
-                                &tx,
-                                clash_api_label,
-                                &mut last_connection_error,
-                                err,
-                            );
-                        }
-                    }
-                    if Instant::now() >= next_proxies
-                        || proxies_refresh.swap(false, Ordering::Relaxed)
-                    {
-                        match client.proxies().await {
-                            Ok(snapshot) => {
-                                last_proxy_error = None;
-                                if tx.send(AppEvent::Proxies { epoch, snapshot }).is_err() {
-                                    break;
-                                }
-                            }
-                            Err(err) => {
-                                report_clash_error(
-                                    &tx,
-                                    clash_api_label,
-                                    &mut last_proxy_error,
-                                    err,
-                                );
-                            }
-                        }
-                        next_proxies = Instant::now() + PROXIES_REFRESH_INTERVAL;
-                    }
-                    tokio::select! {
-                        _ = tokio::time::sleep(interval) => {}
-                        _ = metrics_wake.notified() => {}
-                    }
-                }
-            },
-        ));
-    }
-
-    fn refresh_proxy_ips(&mut self) {
-        if self.proxy_runtime.proxy.is_none() || self.metrics_state.proxy_ips_in_flight {
-            return;
-        }
-        self.metrics_state.proxy_ips_in_flight = true;
-        self.metrics_state.last_proxy_ips = Instant::now();
-        let epoch = self.proxy_runtime.epoch;
-        let tx = self.events_tx.clone();
-        let v4_url = self.config.proxy_ip_v4_url.clone();
-        let v6_url = self.config.proxy_ip_v6_url.clone();
-        let proxy_url = match self
-            .proxy_runtime
-            .proxy
-            .as_ref()
-            .and_then(|proxy| proxy.lan_auth.as_ref())
-        {
-            Some((username, password)) => netinfo::local_proxy_url_with_auth(
-                self.proxy_runtime
-                    .proxy
-                    .as_ref()
-                    .map_or(self.config.port, |proxy| proxy.port),
-                username,
-                password,
-            ),
-            None => netinfo::local_proxy_url(
-                self.proxy_runtime
-                    .proxy
-                    .as_ref()
-                    .map_or(self.config.port, |proxy| proxy.port),
-            ),
-        };
-        self.spawn_guarded(BackgroundTask::ProxyIps, async move {
-            let (v4, v6) = tokio::join!(
-                netinfo::fetch_proxy_ip(&v4_url, &proxy_url),
-                netinfo::fetch_proxy_ip(&v6_url, &proxy_url)
-            );
-            let mut ips = Vec::new();
-            let mut errors = Vec::new();
-            match v4 {
-                Ok(ip) => ips.push(format!("v4 {ip}")),
-                Err(err) => errors.push(format!("v4 {err}")),
-            }
-            match v6 {
-                Ok(ip) => ips.push(format!("v6 {ip}")),
-                Err(err) => errors.push(format!("v6 {err}")),
-            }
-            let _ = tx.send(AppEvent::ProxyIps { epoch, ips, errors });
-        });
-    }
-
-    fn spawn_selection_put(
-        &mut self,
-        target: String,
-        label: String,
-        retry: bool,
-        notice: Option<SelectionNotice>,
-    ) {
-        let Some(proxy) = self.proxy_runtime.proxy.as_ref() else {
-            return;
-        };
-        let client = ClashClient::new(proxy.clash.port, proxy.clash.secret.clone());
-        let generation = self
-            .selection_state
-            .selection_generation
-            .load(Ordering::Relaxed);
-        let token = self.selection_state.selection_generation.clone();
-        let tx = self.events_tx.clone();
-        self.spawn_guarded(BackgroundTask::Selection, async move {
-            let retries = if retry { 19 } else { 0 };
-            match select_with_generation(client, &target, &token, generation, retries).await {
-                Some(Ok(())) => {
-                    match notice {
-                        Some(SelectionNotice::Node) => {
-                            let _ = tx.send(AppEvent::NodeSelected(target));
-                        }
-                        Some(SelectionNotice::Auto) => {
-                            let _ = tx.send(AppEvent::AutoSelected);
-                        }
-                        None => {}
-                    }
-                    let _ = tx.send(AppEvent::Info(label));
-                    let _ = tx.send(AppEvent::SelectionApplied);
-                }
-                Some(Err(err)) => {
-                    let _ = tx.send(AppEvent::Error(err.to_string()));
-                }
-                None => {}
-            }
-        });
     }
 
     fn apply_binary_metadata(&mut self, metadata: &BinaryMetadata) {
@@ -2204,336 +1766,12 @@ impl App {
         self.refresh_previous_binary_state();
     }
 
-    fn select_node(&mut self) {
-        let Some(node) = self
-            .metrics_state
-            .nodes
-            .get(self.ui_state.selected)
-            .cloned()
-        else {
-            return;
-        };
-        if self.proxy_busy() {
-            self.ui_state.last_error = Some(self.text().msg_proxy_busy.to_string());
-            return;
-        }
-        if self.proxy_runtime.proxy.is_none() {
-            self.selection_state.preferred_node = Some(node.tag.clone());
-            self.selection_state.pending_selection = Some(PendingSelection::Node(node.tag.clone()));
-            self.notify(format!(
-                "{}: {}",
-                self.text().msg_node_selected_pending,
-                node.name
-            ));
-            return;
-        }
-        self.selection_state
-            .selection_generation
-            .fetch_add(1, Ordering::Relaxed);
-        if !self.proxy_runtime.proxy_node_tags.is_empty()
-            && !self.proxy_runtime.proxy_node_tags.contains(&node.tag)
-        {
-            self.selection_state.preferred_node = Some(node.tag.clone());
-            self.selection_state.pending_selection = None;
-            let restarting = self.auto_restart_after_change();
-            self.notify(if restarting {
-                self.text().msg_node_switching
-            } else {
-                self.text().msg_node_not_in_runtime
-            });
-            return;
-        }
-        let tag = node.tag.clone();
-        let name = node.name.clone();
-        self.selection_state.pending_selection = None;
-        self.invalidate_health_tasks();
-        self.request_metrics_refresh();
-        self.notify(format!("{}: {name}", self.text().msg_node_selected));
-        let label = format!("{}: {name}", self.text().msg_node_selected);
-        self.spawn_selection_put(tag, label, false, Some(SelectionNotice::Node));
-    }
-
-    fn apply_pending_selection(&mut self) {
-        let Some(pending) = self.selection_state.pending_selection.take() else {
-            return;
-        };
-        let (target, label, notice) = match pending {
-            PendingSelection::Auto => {
-                let Some(mut target) = self.auto_selection_target() else {
-                    let message = self.text().no_matching_nodes.to_string();
-                    let _ = self.events_tx.send(AppEvent::Error(message));
-                    return;
-                };
-                if target == tags::AUTO && !self.proxy_runtime.runtime_has_auto {
-                    target = self
-                        .auto_candidate_tags()
-                        .first()
-                        .cloned()
-                        .unwrap_or(target);
-                }
-                (
-                    target,
-                    self.text().msg_auto_enabled.to_string(),
-                    SelectionNotice::Auto,
-                )
-            }
-            PendingSelection::Node(tag) => {
-                let name = self
-                    .metrics_state
-                    .nodes
-                    .iter()
-                    .find(|node| node.tag == tag)
-                    .map(|node| node.name.clone())
-                    .unwrap_or_else(|| tag.clone());
-                (
-                    tag,
-                    format!("{}: {name}", self.text().msg_node_selected),
-                    SelectionNotice::Node,
-                )
-            }
-        };
-        self.request_metrics_refresh();
-        self.spawn_selection_put(target, label, true, Some(notice));
-    }
-
-    fn test_node_delay(&mut self) {
-        let Some(node) = self.metrics_state.nodes.get(self.ui_state.selected) else {
-            return;
-        };
-        let Some(proxy) = self.proxy_runtime.proxy.as_ref() else {
-            self.ui_state.last_error = Some(self.text().msg_proxy_not_running.to_string());
-            return;
-        };
-        let client = ClashClient::new(proxy.clash.port, proxy.clash.secret.clone());
-        let tag = node.tag.clone();
-        if !self.metrics_state.delay_testing.insert(tag.clone()) {
-            return;
-        }
-        let epoch = self.proxy_runtime.epoch;
-        let test_url = self.config.test_url.clone();
-        let label = self.text().msg_node_delay;
-        let tx = self.events_tx.clone();
-        self.spawn_guarded(BackgroundTask::DelayTest, async move {
-            let result = client.delay(&tag, &test_url).await;
-            let failed = matches!(health_outcome(&result), HealthOutcome::Failed);
-            match result {
-                Ok(delay) => {
-                    let _ = tx.send(AppEvent::NodeDelay {
-                        epoch,
-                        tag: tag.clone(),
-                        delay: Some(delay),
-                        failed: false,
-                        clear_testing: true,
-                    });
-                    let _ = tx.send(AppEvent::Info(format!("{label}: {tag} {delay} ms")));
-                }
-                Err(err) => {
-                    let _ = tx.send(AppEvent::NodeDelay {
-                        epoch,
-                        tag,
-                        delay: None,
-                        failed,
-                        clear_testing: true,
-                    });
-                    let _ = tx.send(AppEvent::Error(err.to_string()));
-                }
-            }
-        });
-    }
-
-    fn maybe_test_node_delays(&mut self, force: bool) {
-        if self.proxy_runtime.proxy.is_none()
-            || self.metrics_state.delay_sweep_running
-            || !self.metrics_state.delay_testing.is_empty()
-        {
-            return;
-        }
-        if !force
-            && self
-                .metrics_state
-                .last_delay_sweep
-                .is_some_and(|at| at.elapsed() < DELAY_SWEEP_COOLDOWN)
-        {
-            return;
-        }
-        let Some(proxy) = self.proxy_runtime.proxy.as_ref() else {
-            return;
-        };
-        let tags: Vec<String> = self
-            .metrics_state
-            .nodes
-            .iter()
-            .take(MAX_LIST_ROWS)
-            .filter(|node| force || !self.metrics_state.node_delays.contains_key(&node.tag))
-            .map(|node| node.tag.clone())
-            .collect();
-        if tags.is_empty() {
-            return;
-        }
-        let client = ClashClient::new(proxy.clash.port, proxy.clash.secret.clone());
-        let test_url = self.config.test_url.clone();
-        let tx = self.events_tx.clone();
-        let epoch = self.proxy_runtime.epoch;
-        self.metrics_state.delay_sweep_running = true;
-        self.metrics_state.last_delay_sweep = Some(Instant::now());
-        self.metrics_state.delay_testing = tags.iter().cloned().collect();
-        self.spawn_guarded(BackgroundTask::DelaySweep, async move {
-            for chunk in tags.chunks(DELAY_TEST_CONCURRENCY) {
-                let mut tasks = JoinSet::new();
-                for tag in chunk.iter().cloned() {
-                    let client = client.clone();
-                    let test_url = test_url.clone();
-                    tasks.spawn(async move {
-                        let result = client.delay(&tag, &test_url).await;
-                        let failed = matches!(health_outcome(&result), HealthOutcome::Failed);
-                        (tag, result.ok(), failed)
-                    });
-                }
-                while let Some(result) = tasks.join_next().await {
-                    if let Ok((tag, delay, failed)) = result {
-                        let _ = tx.send(AppEvent::NodeDelay {
-                            epoch,
-                            tag,
-                            delay,
-                            failed,
-                            clear_testing: true,
-                        });
-                    }
-                }
-            }
-            let _ = tx.send(AppEvent::NodeDelaySweepDone { epoch });
-        });
-    }
-
-    fn auto_tags_signature(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.metrics_state.nodes.len().hash(&mut hasher);
-        for node in &self.metrics_state.nodes {
-            node.tag.hash(&mut hasher);
-            node.name.hash(&mut hasher);
-            node.source.hash(&mut hasher);
-        }
-        self.config.keywords_include.hash(&mut hasher);
-        self.config.keywords_exclude.hash(&mut hasher);
-        hasher.finish()
-    }
-
-    fn refresh_auto_tags_cache(&mut self) {
-        let signature = self.auto_tags_signature();
-        if self
-            .metrics_state
-            .auto_tags_cache
-            .as_ref()
-            .is_some_and(|(cached, _)| *cached == signature)
-        {
-            return;
-        }
-        let tags = crate::selection::filter_node_tags(
-            &self.metrics_state.nodes,
-            &self.config.keywords_include,
-            &self.config.keywords_exclude,
-        );
-        self.metrics_state.auto_tags_cache = Some((signature, tags));
-    }
-
-    fn auto_candidate_tags(&self) -> Vec<String> {
-        let signature = self.auto_tags_signature();
-        if let Some((cached, tags)) = &self.metrics_state.auto_tags_cache {
-            if *cached == signature {
-                return tags.clone();
-            }
-        }
-        crate::selection::filter_node_tags(
-            &self.metrics_state.nodes,
-            &self.config.keywords_include,
-            &self.config.keywords_exclude,
-        )
-    }
-
-    fn auto_selection_target(&self) -> Option<String> {
-        let filtered = self.auto_candidate_tags();
-        if filtered.len() >= 2 {
-            Some(tags::AUTO.to_string())
-        } else {
-            filtered.first().cloned()
-        }
-    }
-
-    fn select_node_auto(&mut self) {
-        if self.proxy_busy() {
-            self.ui_state.last_error = Some(self.text().msg_proxy_busy.to_string());
-            return;
-        }
-        if self.proxy_runtime.proxy.is_none() {
-            self.selection_state.preferred_node = None;
-            self.selection_state.pending_selection = Some(PendingSelection::Auto);
-            self.notify(self.text().msg_auto_pending);
-            return;
-        }
-        self.selection_state
-            .selection_generation
-            .fetch_add(1, Ordering::Relaxed);
-        let Some(target) = self.auto_selection_target() else {
-            self.ui_state.last_error = Some(self.text().no_matching_nodes.to_string());
-            return;
-        };
-        if target == tags::AUTO && !self.proxy_runtime.runtime_has_auto {
-            self.selection_state.preferred_node = None;
-            self.selection_state.pending_selection = Some(PendingSelection::Auto);
-            if self.auto_restart_after_change() {
-                self.notify(self.text().msg_auto_restarting);
-            } else {
-                self.selection_state.pending_selection = None;
-            }
-            return;
-        }
-        if self.proxy_runtime.proxy.is_none() {
-            return;
-        }
-        self.selection_state.pending_selection = None;
-        self.invalidate_health_tasks();
-        self.request_metrics_refresh();
-        let label = self.text().msg_auto_enabled.to_string();
-        self.spawn_selection_put(target, label, false, Some(SelectionNotice::Auto));
-    }
-
-    fn record_delay_measurement(&mut self, tag: String, delay: Option<u64>, failed: bool) {
-        if let Some(delay) = delay.filter(|delay| *delay > 0) {
-            self.health.quality.record_success(&tag, delay);
-            self.metrics_state.node_delays.insert(tag, delay);
-            self.sort_nodes_if_visible();
-        } else if failed {
-            self.health.quality.record_failure(&tag);
-        }
-    }
-
-    fn reset_metrics(&mut self) {
-        self.metrics_state.up_speed = 0.0;
-        self.metrics_state.down_speed = 0.0;
-        self.metrics_state.last_totals = None;
-        self.metrics_state.metrics = MetricsSnapshot::default();
-        self.metrics_state.proxy_ips.clear();
-        self.ui_state.last_node_sort = None;
-        self.sort_nodes_if_visible();
-        self.metrics_state.proxy_ips_in_flight = false;
-        self.metrics_state.proxy_ip_backoff_secs = 5;
-        self.metrics_state.node_delays.clear();
-        self.metrics_state.delay_testing.clear();
-        self.metrics_state.connection_cursor = None;
-        self.metrics_state.delay_sweep_running = false;
-        self.metrics_state.last_delay_sweep = None;
-        self.subscription_state.pending_refresh_apply = None;
-        self.reset_health_state();
-    }
-
     fn toggle_language(&mut self) {
         let mut config = self.config.clone();
         config.language = config.language.toggle();
-        if let Err(err) = config.save(&self.paths.config_file) {
-            self.ui_state.last_error = Some(err.to_string());
+        if let Err(err) = self.save_config_changes(config) {
+            self.ui_state.last_error = Some(err);
         } else {
-            self.config = config;
             self.notify(self.text().settings_saved);
         }
     }
@@ -2541,11 +1779,10 @@ impl App {
     pub fn toggle_allow_lan(&mut self) {
         let mut config = self.config.clone();
         config.allow_lan = !config.allow_lan;
-        if let Err(err) = config.save(&self.paths.config_file) {
-            self.ui_state.last_error = Some(err.to_string());
+        if let Err(err) = self.save_config_changes(config) {
+            self.ui_state.last_error = Some(err);
             return;
         }
-        self.config = config;
         self.ui_state.selected = self.ui_state.selected.min(
             settings_items(self.config.allow_lan)
                 .len()
@@ -2849,7 +2086,7 @@ fn empty_runtime(config: SubscriptionConfig) -> SubscriptionRuntime {
         config,
         source_url_hash: None,
         nodes: Vec::new(),
-        unsupported: Vec::new(),
+        unsupported_count: 0,
         last_updated: None,
         error: None,
         stale: false,

@@ -7,15 +7,36 @@ pub(crate) enum NodeSort {
     Name,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum ConfirmAction {
+    #[default]
+    None,
+    Restart,
+    Rollback,
+    DeleteSubscription(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PageCursor {
+    Index(usize),
+    Node { tag: Option<String>, index: usize },
+    Connection { id: Option<String>, index: usize },
+}
+
+impl Default for PageCursor {
+    fn default() -> Self {
+        Self::Index(0)
+    }
+}
+
 pub(crate) struct UiState {
     pub(crate) page: Page,
     pub(crate) dashboard_scroll: usize,
     pub(crate) dashboard_max_scroll: usize,
     pub(crate) selected: usize,
-    pub(crate) page_selection: [usize; 7],
-    pub(crate) nodes_cursor_tag: Option<String>,
+    pub(crate) page_cursors: [PageCursor; 7],
     pub(crate) log_detail_max_scroll: usize,
-    pub(crate) subscription_delete: Option<String>,
+    pub(crate) confirm: ConfirmAction,
     pub(crate) log_source: LogSource,
     pub(crate) log_filter: LogLevel,
     pub(crate) log_follow: bool,
@@ -23,8 +44,6 @@ pub(crate) struct UiState {
     pub(crate) last_error: Option<String>,
     pub(crate) message: Option<String>,
     pub(crate) message_at: Option<Instant>,
-    pub(crate) restart_confirm: bool,
-    pub(crate) rollback_confirm: bool,
     pub(crate) help_scroll: usize,
     pub(crate) help_max_scroll: usize,
     pub(crate) overlay: Option<Overlay>,
@@ -40,10 +59,9 @@ impl Default for UiState {
             dashboard_scroll: 0,
             dashboard_max_scroll: 0,
             selected: 0,
-            page_selection: [0; 7],
-            nodes_cursor_tag: None,
+            page_cursors: std::array::from_fn(|_| PageCursor::default()),
             log_detail_max_scroll: 0,
-            subscription_delete: None,
+            confirm: ConfirmAction::default(),
             log_source: LogSource::All,
             log_filter: LogLevel::Info,
             log_follow: true,
@@ -51,8 +69,6 @@ impl Default for UiState {
             last_error: None,
             message: None,
             message_at: None,
-            restart_confirm: false,
-            rollback_confirm: false,
             help_scroll: 0,
             help_max_scroll: 0,
             overlay: None,

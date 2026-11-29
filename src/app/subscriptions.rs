@@ -394,11 +394,7 @@ impl App {
             .selected
             .min(self.max_selection_for(self.ui_state.page).saturating_sub(1));
         if self.ui_state.page == Page::Nodes {
-            self.ui_state.nodes_cursor_tag = self
-                .metrics_state
-                .nodes
-                .get(self.ui_state.selected)
-                .map(|node| node.tag.clone());
+            self.remember_cursor();
         }
         self.ui_state.last_node_sort = None;
         self.sort_nodes_if_visible();

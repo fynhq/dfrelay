@@ -1,6 +1,6 @@
 use super::*;
 use crate::logging::LogLine;
-use crate::state::{KeywordField, OverlayKind, SettingsAction, SettingsItem, MAIN_PAGES};
+use crate::state::{KeywordField, OverlayKind, SettingsAction, MAIN_PAGES};
 use ring::rand::SecureRandom;
 use std::time::{Duration, Instant};
 
@@ -11,9 +11,7 @@ impl App {
                 self.close_overlay();
                 return;
             }
-            self.ui_state.restart_confirm = false;
-            self.ui_state.rollback_confirm = false;
-            self.ui_state.subscription_delete = None;
+            self.ui_state.confirm = ConfirmAction::None;
             self.binary_state.setup.pending_install = None;
             self.binary_state.setup.message = None;
             self.detach_clients();
@@ -31,22 +29,9 @@ impl App {
         {
             return;
         }
-        if self.ui_state.rollback_confirm {
-            match key.code {
-                KeyCode::Char('b') => {
-                    self.ui_state.rollback_confirm = false;
-                    self.perform_rollback();
-                    return;
-                }
-                KeyCode::Esc => {
-                    self.ui_state.rollback_confirm = false;
-                    return;
-                }
-                _ => {
-                    self.ui_state.rollback_confirm = false;
-                    return;
-                }
-            }
+        if self.ui_state.confirm == ConfirmAction::Rollback {
+            self.handle_confirm_key(key);
+            return;
         }
         if self.binary_state.setup.pending_install.is_some() {
             if key.code == KeyCode::Enter {
@@ -61,39 +46,12 @@ impl App {
             self.handle_overlay_key(kind, key);
             return;
         }
-        if self.ui_state.restart_confirm {
-            match key.code {
-                KeyCode::Char('R') => {
-                    self.ui_state.restart_confirm = false;
-                    self.perform_restart();
-                    return;
-                }
-                KeyCode::Esc => {
-                    self.ui_state.restart_confirm = false;
-                    return;
-                }
-                _ => {
-                    self.ui_state.restart_confirm = false;
-                    return;
-                }
-            }
-        }
-        if let Some(id) = self.ui_state.subscription_delete.clone() {
-            match key.code {
-                KeyCode::Char('d') => {
-                    self.ui_state.subscription_delete = None;
-                    self.delete_subscription(&id);
-                    return;
-                }
-                KeyCode::Esc => {
-                    self.ui_state.subscription_delete = None;
-                    return;
-                }
-                _ => {
-                    self.ui_state.subscription_delete = None;
-                    return;
-                }
-            }
+        if matches!(
+            self.ui_state.confirm,
+            ConfirmAction::Restart | ConfirmAction::DeleteSubscription(_)
+        ) {
+            self.handle_confirm_key(key);
+            return;
         }
         if self.ui_state.page == Page::Dashboard {
             match key.code {
@@ -207,6 +165,29 @@ impl App {
         }
     }
 
+    fn handle_confirm_key(&mut self, key: KeyEvent) {
+        let action = self.ui_state.confirm.clone();
+        self.ui_state.confirm = ConfirmAction::None;
+        match action {
+            ConfirmAction::Restart => {
+                if key.code == KeyCode::Char('R') {
+                    self.perform_restart();
+                }
+            }
+            ConfirmAction::Rollback => {
+                if key.code == KeyCode::Char('b') {
+                    self.perform_rollback();
+                }
+            }
+            ConfirmAction::DeleteSubscription(id) => {
+                if key.code == KeyCode::Char('d') {
+                    self.delete_subscription(&id);
+                }
+            }
+            ConfirmAction::None => {}
+        }
+    }
+
     pub(super) fn handle_enter(&mut self) {
         match self.ui_state.page {
             Page::Dashboard => {
@@ -269,7 +250,7 @@ impl App {
     }
 
     pub(super) fn copy_connection_target(&mut self) {
-        let Some(Some(cursor)) = self.metrics_state.connection_cursor.as_ref() else {
+        let Some(cursor) = self.connection_cursor_id() else {
             return;
         };
         let Some(connection) = self
@@ -277,7 +258,7 @@ impl App {
             .metrics
             .connections
             .iter()
-            .find(|connection| connection.id == *cursor)
+            .find(|connection| connection.id == cursor)
         else {
             return;
         };
@@ -288,62 +269,71 @@ impl App {
         self.notify(self.text().settings_copied);
     }
 
-    pub(super) fn remember_connection_cursor(&mut self) {
-        if self.ui_state.page != Page::Connections {
-            return;
+    fn connection_cursor_id(&self) -> Option<String> {
+        match &self.ui_state.page_cursors[Page::Connections.index()] {
+            PageCursor::Connection { id: Some(id), .. } => Some(id.clone()),
+            _ => None,
         }
-        self.metrics_state.connection_cursor = Some(
-            self.metrics_state
-                .metrics
-                .connections
-                .get(self.ui_state.selected)
-                .map(|connection| connection.id.clone()),
-        );
+    }
+
+    pub(super) fn remember_cursor(&mut self) {
+        let page = self.ui_state.page;
+        let selected = self.ui_state.selected;
+        let cursor = match page {
+            Page::Nodes => PageCursor::Node {
+                tag: self
+                    .metrics_state
+                    .nodes
+                    .get(selected)
+                    .map(|node| node.tag.clone()),
+                index: selected,
+            },
+            Page::Connections => PageCursor::Connection {
+                id: self
+                    .metrics_state
+                    .metrics
+                    .connections
+                    .get(selected)
+                    .map(|connection| connection.id.clone()),
+                index: selected,
+            },
+            _ => PageCursor::Index(selected),
+        };
+        self.ui_state.page_cursors[page.index()] = cursor;
     }
 
     pub(super) fn reindex_connection_selection(&mut self) {
         if self.ui_state.page != Page::Connections {
             return;
         }
-        match self.metrics_state.connection_cursor.clone() {
-            None => {
-                self.metrics_state.connection_cursor = Some(
-                    self.metrics_state
-                        .metrics
-                        .connections
-                        .get(self.ui_state.selected)
-                        .map(|connection| connection.id.clone()),
-                );
-            }
-            Some(Some(cursor)) => {
-                if let Some(index) = self
-                    .metrics_state
+        let (cursor, fallback) = match &self.ui_state.page_cursors[Page::Connections.index()] {
+            PageCursor::Connection { id, index } => (id.clone(), *index),
+            _ => (
+                self.metrics_state
                     .metrics
                     .connections
-                    .iter()
-                    .position(|connection| connection.id == cursor)
-                {
-                    self.ui_state.selected = index;
-                } else {
-                    self.metrics_state.connection_cursor = Some(None);
-                    self.ui_state.selected = self.ui_state.selected.min(
-                        self.metrics_state
-                            .metrics
-                            .connections
-                            .len()
-                            .saturating_sub(1),
-                    );
-                }
+                    .get(self.ui_state.selected)
+                    .map(|connection| connection.id.clone()),
+                self.ui_state.selected,
+            ),
+        };
+        let connections = &self.metrics_state.metrics.connections;
+        let max = connections.len().saturating_sub(1);
+        if let Some(cursor) = cursor {
+            if let Some(index) = connections
+                .iter()
+                .position(|connection| connection.id == cursor)
+            {
+                self.ui_state.selected = index;
+            } else {
+                self.ui_state.selected = fallback.min(max);
+                self.ui_state.page_cursors[Page::Connections.index()] = PageCursor::Connection {
+                    id: None,
+                    index: self.ui_state.selected,
+                };
             }
-            Some(None) => {
-                self.ui_state.selected = self.ui_state.selected.min(
-                    self.metrics_state
-                        .metrics
-                        .connections
-                        .len()
-                        .saturating_sub(1),
-                );
-            }
+        } else {
+            self.ui_state.selected = fallback.min(max);
         }
     }
 
@@ -366,38 +356,46 @@ impl App {
         if self.ui_state.page == page {
             return;
         }
-        self.ui_state.page_selection[self.ui_state.page.index()] = self.ui_state.selected;
-        if self.ui_state.page == Page::Nodes {
-            self.ui_state.nodes_cursor_tag = self
-                .metrics_state
-                .nodes
-                .get(self.ui_state.selected)
-                .map(|node| node.tag.clone());
-        }
+        self.remember_cursor();
         if self.ui_state.page == Page::Help && page != Page::Help {
             self.ui_state.help_return = None;
         }
         self.close_overlay();
         self.ui_state.page = page;
-        self.ui_state.subscription_delete = None;
-        self.ui_state.rollback_confirm = false;
-        let max = self.max_selection_for(page);
-        if page == Page::Logs && self.ui_state.log_follow {
-            self.ui_state.selected = max.saturating_sub(1);
-        } else if page == Page::Nodes {
-            let by_tag = self.ui_state.nodes_cursor_tag.as_ref().and_then(|tag| {
-                self.metrics_state
-                    .nodes
-                    .iter()
-                    .position(|node| node.tag == *tag)
-            });
-            self.ui_state.selected = by_tag
-                .unwrap_or(self.ui_state.page_selection[page.index()])
-                .min(max.saturating_sub(1));
-        } else {
-            self.ui_state.selected =
-                self.ui_state.page_selection[page.index()].min(max.saturating_sub(1));
+        if matches!(
+            self.ui_state.confirm,
+            ConfirmAction::Rollback | ConfirmAction::DeleteSubscription(_)
+        ) {
+            self.ui_state.confirm = ConfirmAction::None;
         }
+        let max = self.max_selection_for(page);
+        let saved = self.ui_state.page_cursors[page.index()].clone();
+        let selected = match saved {
+            PageCursor::Node { tag, index } => tag
+                .and_then(|tag| {
+                    self.metrics_state
+                        .nodes
+                        .iter()
+                        .position(|node| node.tag == tag)
+                })
+                .unwrap_or(index),
+            PageCursor::Connection { id, index } => id
+                .and_then(|id| {
+                    self.metrics_state
+                        .metrics
+                        .connections
+                        .iter()
+                        .position(|connection| connection.id == id)
+                })
+                .unwrap_or(index),
+            PageCursor::Index(index) => index,
+        };
+        self.ui_state.selected = if page == Page::Logs && self.ui_state.log_follow {
+            max.saturating_sub(1)
+        } else {
+            selected.min(max.saturating_sub(1))
+        };
+        self.remember_cursor();
         if page == Page::Nodes {
             self.sort_nodes_preserving_selection();
             self.maybe_test_node_delays(false);
@@ -469,7 +467,6 @@ impl App {
     }
 
     pub(super) fn sort_nodes_preserving_selection(&mut self) {
-        self.refresh_auto_tags_cache();
         let selected_tag = self
             .metrics_state
             .nodes
@@ -494,7 +491,9 @@ impl App {
                     .selected
                     .min(self.metrics_state.nodes.len().saturating_sub(1))
             });
-        self.refresh_auto_tags_cache();
+        if self.ui_state.page == Page::Nodes {
+            self.remember_cursor();
+        }
         self.ui_state.last_node_sort = Some(Instant::now());
     }
 
@@ -589,7 +588,7 @@ impl App {
         else {
             return;
         };
-        self.ui_state.subscription_delete = Some(runtime.config.id.clone());
+        self.ui_state.confirm = ConfirmAction::DeleteSubscription(runtime.config.id.clone());
         self.ui_state.message = None;
         self.ui_state.message_at = None;
     }
@@ -607,11 +606,10 @@ impl App {
         if config.subscriptions.len() == before {
             return;
         }
-        if let Err(err) = config.save(&self.paths.config_file) {
-            self.ui_state.last_error = Some(err.to_string());
+        if let Err(err) = self.save_config_changes(config) {
+            self.ui_state.last_error = Some(err);
             return;
         }
-        self.config = config;
         self.subscription_state.subscription_refresh_seq.remove(id);
         if self
             .subscription_state
@@ -904,7 +902,7 @@ impl App {
         };
         match item.action() {
             SettingsAction::CopyValue => {
-                let value = self.setting_value(item);
+                let value = self.view().setting_value(item);
                 self.broadcast(ServerMsg::Copy { text: value });
                 self.notify(self.text().settings_copied);
             }
@@ -915,17 +913,6 @@ impl App {
             SettingsAction::EditKeywordsExclude => self.open_keyword_form(KeywordField::Exclude),
             SettingsAction::CycleAppLogLevel => self.cycle_app_log_level(),
             SettingsAction::OpenBinary => self.open_setup_overlay(),
-        }
-    }
-
-    pub(super) fn setting_value(&self, item: SettingsItem) -> String {
-        match item {
-            SettingsItem::Port => self.config.port.to_string(),
-            SettingsItem::DnsServers => self.config.dns_servers.join(", "),
-            SettingsItem::TestUrl => self.config.test_url.clone(),
-            SettingsItem::ConfigPath => self.paths.config_file.display().to_string(),
-            SettingsItem::LogFile => self.logger.current_file().display().to_string(),
-            _ => String::new(),
         }
     }
 
@@ -993,11 +980,10 @@ impl App {
     pub(super) fn cycle_app_log_level(&mut self) {
         let mut config = self.config.clone();
         config.app_log_level = config.app_log_level.next_filter();
-        if let Err(err) = config.save(&self.paths.config_file) {
-            self.ui_state.last_error = Some(err.to_string());
+        if let Err(err) = self.save_config_changes(config) {
+            self.ui_state.last_error = Some(err);
             return;
         }
-        self.config = config;
         self.logger
             .set_levels(self.config.app_log_level, self.config.singbox_log_level);
         self.notify(self.text().settings_saved);

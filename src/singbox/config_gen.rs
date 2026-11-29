@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use crate::config::{Config, DEFAULT_DNS_SERVERS};
 use crate::logging::LogLevel;
-use crate::selection::filter_nodes;
+use crate::selection::filter_node_tags;
 use crate::subscription::model::Node;
 
 use super::tags;
@@ -95,11 +95,10 @@ pub fn generate_with_selection(
     }
 
     let node_tags: Vec<String> = nodes.iter().map(|node| node.tag.clone()).collect();
-    let auto_nodes = filter_nodes(nodes, &config.keywords_include, &config.keywords_exclude);
-    if auto_nodes.is_empty() {
+    let auto_tags = filter_node_tags(nodes, &config.keywords_include, &config.keywords_exclude);
+    if auto_tags.is_empty() {
         return Err(ConfigGenError::NoMatchingNodes);
     }
-    let auto_tags: Vec<String> = auto_nodes.iter().map(|node| node.tag.clone()).collect();
     let selector_outbounds = if auto_tags.len() >= 2 {
         let mut values = vec![tags::AUTO.to_string()];
         values.extend(node_tags.iter().cloned());

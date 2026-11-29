@@ -504,14 +504,14 @@ impl App {
 
     pub(super) fn finish_recovery_refresh(&mut self) {
         self.reset_health_failures();
-        let auto_nodes = crate::selection::filter_nodes(
+        let auto_tags = crate::selection::filter_node_tags(
             &self.metrics_state.nodes,
             &self.config.keywords_include,
             &self.config.keywords_exclude,
         );
-        let has_new = auto_nodes
+        let has_new = auto_tags
             .iter()
-            .any(|node| !self.proxy_runtime.proxy_node_tags.contains(&node.tag));
+            .any(|tag| !self.proxy_runtime.proxy_node_tags.contains(tag));
         if !has_new {
             self.ui_state.last_error = Some(self.text().msg_health_no_nodes.to_string());
             self.logger.app(

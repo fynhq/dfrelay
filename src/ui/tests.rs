@@ -1,6 +1,6 @@
 #![allow(clippy::field_reassign_with_default)]
 use super::*;
-use crate::app::App;
+use crate::app::{App, ConfirmAction};
 use crate::config::{Config, Paths};
 use crate::i18n::Lang;
 use crate::logging::{LogLevel, LogTimestamp, Logger};
@@ -194,13 +194,13 @@ async fn setup_page_shows_versions_status_and_neutral_hint() {
     assert!(compact.contains("上一版本v1.14.0"), "{compact}");
     assert!(compact.contains("状态可升级"), "{compact}");
 
-    app.ui_state.rollback_confirm = true;
+    app.ui_state.confirm = ConfirmAction::Rollback;
     let content = rendered(&app, 30);
     let last_line: String = content.chars().skip(100 * 29).collect();
     let compact: String = last_line.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(compact.contains("再按b切换版本"), "{last_line}");
 
-    app.ui_state.rollback_confirm = false;
+    app.ui_state.confirm = ConfirmAction::None;
     app.binary_state.setup.rollback_in_flight = true;
     let content = rendered(&app, 30);
     let compact: String = content.chars().filter(|c| !c.is_whitespace()).collect();
@@ -711,7 +711,7 @@ async fn tables_keep_two_spaces_between_columns_and_one_at_the_right_edge() {
 
         view.page = Page::Connections;
         view.metrics.connections = vec![connection()];
-        view.connection_count = 1;
+        view.metrics.total_connections = 1;
         let rows = rendered_rows(&view, 100, 30);
         let header = rows
             .iter()
@@ -1493,7 +1493,7 @@ async fn restart_progress_replaces_footer_hints() {
 #[tokio::test]
 async fn restart_confirmation_is_shown_in_the_footer() {
     let (mut app, _dir) = test_app(Lang::Zh).await;
-    app.ui_state.restart_confirm = true;
+    app.ui_state.confirm = ConfirmAction::Restart;
     let content = rendered(&app, 30);
     let last_line: String = content.chars().skip(100 * 29).collect();
     let compact: String = last_line.chars().filter(|c| !c.is_whitespace()).collect();
@@ -1504,7 +1504,7 @@ async fn restart_confirmation_is_shown_in_the_footer() {
 async fn delete_confirmation_stays_in_the_footer() {
     let (mut app, _dir) = test_app(Lang::Zh).await;
     app.ui_state.page = Page::Subscriptions;
-    app.ui_state.subscription_delete = Some("s-1".to_string());
+    app.ui_state.confirm = ConfirmAction::DeleteSubscription("s-1".to_string());
     let content = rendered(&app, 30);
     let last_line: String = content.chars().skip(100 * 29).collect();
     let compact: String = last_line.chars().filter(|c| !c.is_whitespace()).collect();

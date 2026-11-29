@@ -6,11 +6,10 @@ use serde::{Deserialize, Serialize};
 use crate::config::SubscriptionConfig;
 use crate::fsutil;
 
-use super::detect::UnsupportedNode;
 use super::model::Node;
 use super::SubscriptionRuntime;
 
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct CacheFile {
@@ -27,7 +26,7 @@ struct CachedSubscription {
     #[serde(default)]
     nodes: Vec<Node>,
     #[serde(default)]
-    unsupported: Vec<UnsupportedNode>,
+    unsupported_count: usize,
 }
 
 pub fn load(path: &Path, configs: &[SubscriptionConfig]) -> Vec<SubscriptionRuntime> {
@@ -57,7 +56,7 @@ pub fn load(path: &Path, configs: &[SubscriptionConfig]) -> Vec<SubscriptionRunt
                 config: config.clone(),
                 source_url_hash: Some(cached.url_hash.clone()),
                 nodes,
-                unsupported: cached.unsupported.clone(),
+                unsupported_count: cached.unsupported_count,
                 last_updated: cached.last_updated.clone(),
                 error: None,
                 stale: true,
@@ -85,7 +84,7 @@ pub fn save(path: &Path, runtimes: &[SubscriptionRuntime]) -> std::io::Result<()
                     .unwrap_or_else(|| url_hash(&runtime.config.url)),
                 last_updated: runtime.last_updated.clone(),
                 nodes: runtime.nodes.clone(),
-                unsupported: runtime.unsupported.clone(),
+                unsupported_count: runtime.unsupported_count,
             })
             .collect(),
     };
@@ -128,7 +127,7 @@ mod tests {
             config,
             source_url_hash: None,
             nodes: vec![node],
-            unsupported: Vec::new(),
+            unsupported_count: 0,
             last_updated: Some("2026-10-29 10:00:00".to_string()),
             error: None,
             stale: false,

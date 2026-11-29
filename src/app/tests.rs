@@ -4,9 +4,11 @@ use super::selection_state::PendingSelection;
 use super::subscriptions::{
     subscription_apply_reason, PendingRefreshApply, SubscriptionApplyReason, SubscriptionDiff,
 };
+use super::ui_state::{ConfirmAction, PageCursor};
 use super::*;
 use crate::singbox::binary::InboxCandidate;
 use crate::state::{KeywordField, SettingsField, SettingsItem};
+use crate::view::{BinaryStatus, View};
 use tempfile::TempDir;
 
 async fn test_app() -> (App, TempDir) {
@@ -33,6 +35,13 @@ fn setting_index(app: &App, item: SettingsItem) -> usize {
         .iter()
         .position(|entry| *entry == item)
         .unwrap()
+}
+
+fn connection_cursor(app: &App) -> Option<String> {
+    match &app.ui_state.page_cursors[Page::Connections.index()] {
+        PageCursor::Connection { id, .. } => id.clone(),
+        _ => None,
+    }
 }
 
 async fn attach_client(app: &mut App, id: u64, viewer: bool) -> mpsc::UnboundedReceiver<ServerMsg> {
@@ -122,9 +131,9 @@ async fn confirmation_keys_only_cancel() {
 
     app.proxy_runtime.status = ProxyStatus::Running;
     app.handle_key(key(KeyCode::Char('R')));
-    assert!(app.ui_state.restart_confirm);
+    assert_eq!(app.ui_state.confirm, ConfirmAction::Restart);
     app.handle_key(key(KeyCode::Char('j')));
-    assert!(!app.ui_state.restart_confirm);
+    assert_eq!(app.ui_state.confirm, ConfirmAction::None);
     assert_eq!(app.ui_state.selected, 0);
 
     app.ui_state.page = Page::Subscriptions;
@@ -140,23 +149,26 @@ async fn confirmation_keys_only_cancel() {
         .push(empty_runtime(config));
     app.ui_state.selected = 0;
     app.handle_key(key(KeyCode::Char('d')));
-    assert!(app.ui_state.subscription_delete.is_some());
+    assert!(matches!(
+        app.ui_state.confirm,
+        ConfirmAction::DeleteSubscription(_)
+    ));
     app.handle_key(key(KeyCode::Char('n')));
-    assert!(app.ui_state.subscription_delete.is_none());
+    assert_eq!(app.ui_state.confirm, ConfirmAction::None);
     assert!(app.ui_state.overlay.is_none());
 }
 
 #[tokio::test]
 async fn ctrl_c_clears_other_confirmations() {
     let (mut app, _dir) = test_app().await;
-    app.ui_state.restart_confirm = true;
+    app.ui_state.confirm = ConfirmAction::Restart;
     app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
-    assert!(!app.ui_state.restart_confirm);
+    assert_eq!(app.ui_state.confirm, ConfirmAction::None);
     assert!(!app.should_quit);
 
-    app.ui_state.subscription_delete = Some("s-1".to_string());
+    app.ui_state.confirm = ConfirmAction::DeleteSubscription("s-1".to_string());
     app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
-    assert!(app.ui_state.subscription_delete.is_none());
+    assert_eq!(app.ui_state.confirm, ConfirmAction::None);
     assert!(!app.should_quit);
 }
 
@@ -265,7 +277,7 @@ async fn rollback_requires_previous_binary() {
         app.ui_state.message.as_deref(),
         Some(app.text().msg_rollback_unavailable)
     );
-    assert!(!app.ui_state.rollback_confirm);
+    assert!(!matches!(app.ui_state.confirm, ConfirmAction::Rollback));
 }
 
 #[tokio::test]
@@ -274,9 +286,9 @@ async fn rollback_confirmation_is_consumed_by_other_keys() {
     app.ui_state.overlay = Some(Overlay::Setup { selected: 0 });
     std::fs::write(app.paths.previous_binary(), b"previous").unwrap();
     app.handle_key(key(KeyCode::Char('b')));
-    assert!(app.ui_state.rollback_confirm);
+    assert_eq!(app.ui_state.confirm, ConfirmAction::Rollback);
     app.handle_key(key(KeyCode::Char('j')));
-    assert!(!app.ui_state.rollback_confirm);
+    assert_eq!(app.ui_state.confirm, ConfirmAction::None);
 }
 
 #[tokio::test]
@@ -454,7 +466,7 @@ async fn connections_enter_copies_the_selected_target() {
             duration_secs: None,
         });
     app.metrics_state.metrics.total_connections = 1;
-    app.remember_connection_cursor();
+    app.remember_cursor();
     app.ui_state.selected = 0;
     app.handle_key(key(KeyCode::Enter));
     assert_eq!(
@@ -615,14 +627,14 @@ async fn restart_requires_two_presses_and_can_be_cancelled() {
     let (mut app, _dir) = test_app().await;
     app.proxy_runtime.status = ProxyStatus::Running;
     app.handle_key(key(KeyCode::Char('R')));
-    assert!(app.ui_state.restart_confirm);
+    assert_eq!(app.ui_state.confirm, ConfirmAction::Restart);
     assert!(app.view().restart_confirm);
     app.handle_key(key(KeyCode::Esc));
-    assert!(!app.ui_state.restart_confirm);
+    assert_eq!(app.ui_state.confirm, ConfirmAction::None);
 
     app.proxy_runtime.status = ProxyStatus::Stopped;
     app.handle_key(key(KeyCode::Char('R')));
-    assert!(!app.ui_state.restart_confirm);
+    assert_eq!(app.ui_state.confirm, ConfirmAction::None);
     assert_eq!(
         app.ui_state.message.as_deref(),
         Some(app.text().msg_proxy_not_running)
@@ -1086,7 +1098,10 @@ async fn subscription_delete_confirmation_is_persistent_and_cancellable() {
     app.ui_state.selected = 0;
 
     app.handle_key(key(KeyCode::Char('d')));
-    assert!(app.ui_state.subscription_delete.is_some());
+    assert!(matches!(
+        app.ui_state.confirm,
+        ConfirmAction::DeleteSubscription(_)
+    ));
     assert!(app.view().subscription_delete);
     assert!(
         app.ui_state.message.is_none(),
@@ -1097,20 +1112,23 @@ async fn subscription_delete_confirmation_is_persistent_and_cancellable() {
     app.ui_state.message_at = Some(Instant::now() - TOAST_TTL - Duration::from_secs(1));
     app.on_tick().await;
     assert!(
-        app.ui_state.subscription_delete.is_some(),
+        matches!(app.ui_state.confirm, ConfirmAction::DeleteSubscription(_)),
         "toast expiry must not cancel the confirmation"
     );
 
     app.handle_key(key(KeyCode::Char('j')));
-    assert!(app.ui_state.subscription_delete.is_none());
+    assert_eq!(app.ui_state.confirm, ConfirmAction::None);
 
     app.handle_key(key(KeyCode::Char('d')));
     app.handle_key(key(KeyCode::Esc));
-    assert!(app.ui_state.subscription_delete.is_none());
+    assert_eq!(app.ui_state.confirm, ConfirmAction::None);
     assert_eq!(app.config.subscriptions.len(), 1);
 
     app.handle_key(key(KeyCode::Char('d')));
-    assert!(app.ui_state.subscription_delete.is_some());
+    assert!(matches!(
+        app.ui_state.confirm,
+        ConfirmAction::DeleteSubscription(_)
+    ));
     app.handle_key(key(KeyCode::Char('d')));
     assert!(app.config.subscriptions.is_empty());
 }
@@ -1672,10 +1690,6 @@ async fn metrics_node_delays_feed_the_nodes_view() {
     app.handle_event(AppEvent::Proxies { epoch, snapshot })
         .await;
     assert_eq!(app.metrics_state.node_delays.get("n1"), Some(&42));
-    assert!(
-        app.metrics_state.metrics.node_delays.is_empty(),
-        "the metrics snapshot must not keep a second delay map"
-    );
     assert_eq!(app.view().node_delays.get("n1"), Some(&42));
 }
 
@@ -2052,7 +2066,7 @@ async fn connections_cursor_follows_id_and_disappears_with_the_connection() {
     })
     .await;
     app.ui_state.selected = 1;
-    app.remember_connection_cursor();
+    app.remember_cursor();
 
     app.handle_event(AppEvent::Connections {
         epoch,
@@ -2064,10 +2078,7 @@ async fn connections_cursor_follows_id_and_disappears_with_the_connection() {
     })
     .await;
     assert_eq!(app.ui_state.selected, 0);
-    assert_eq!(
-        app.metrics_state.connection_cursor,
-        Some(Some("b".to_string()))
-    );
+    assert_eq!(connection_cursor(&app), Some("b".to_string()));
 
     app.handle_event(AppEvent::Connections {
         epoch,
@@ -2078,7 +2089,7 @@ async fn connections_cursor_follows_id_and_disappears_with_the_connection() {
         },
     })
     .await;
-    assert_eq!(app.metrics_state.connection_cursor, Some(None));
+    assert_eq!(connection_cursor(&app), None);
     app.ui_state.message = None;
     app.copy_connection_target();
     assert!(app.ui_state.message.is_none());
@@ -2491,6 +2502,16 @@ async fn nodes_cursor_survives_reorder_while_away() {
 }
 
 #[tokio::test]
+async fn page_cursor_restores_a_simple_page_selection() {
+    let (mut app, _dir) = test_app().await;
+    app.ui_state.page = Page::Settings;
+    app.ui_state.selected = 5;
+    app.switch_page(Page::Dashboard);
+    app.switch_page(Page::Settings);
+    assert_eq!(app.ui_state.selected, 5);
+}
+
+#[tokio::test]
 async fn stale_healthy_probe_does_not_clear_current_health_state() {
     let (mut app, _dir) = test_app().await;
     app.proxy_runtime.status = ProxyStatus::Running;
@@ -2702,7 +2723,7 @@ async fn view_scopes_heavy_lists_to_the_active_page() {
     let view = app.view();
     assert_eq!(view.node_count, 2);
     assert!(view.nodes.is_empty());
-    assert_eq!(view.connection_count, 1);
+    assert_eq!(view.metrics.total_connections, 1);
     assert!(view.metrics.connections.is_empty());
 
     app.ui_state.page = Page::Nodes;

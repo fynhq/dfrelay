@@ -147,9 +147,7 @@ impl App {
         if self.proxy_runtime.preflight_in_flight || self.proxy_runtime.restart_in_progress {
             return false;
         }
-        self.ui_state.restart_confirm = false;
-        self.ui_state.rollback_confirm = false;
-        self.ui_state.subscription_delete = None;
+        self.ui_state.confirm = ConfirmAction::None;
         self.proxy_runtime.preflight_in_flight = true;
         self.proxy_runtime.restart_in_progress = true;
         self.proxy_runtime.preflight_force =
@@ -225,8 +223,7 @@ impl App {
                 self.ui_state.last_error = Some(message.clone());
                 self.logger.app(LogLevel::Warn, message);
                 self.notify(self.text().msg_preflight_failed);
-                self.ui_state.restart_confirm = false;
-                self.ui_state.rollback_confirm = false;
+                self.ui_state.confirm = ConfirmAction::None;
             }
         }
     }

@@ -2,11 +2,9 @@ use super::*;
 
 pub(crate) struct MetricsState {
     pub(crate) nodes: Vec<Node>,
-    pub(crate) auto_tags_cache: Option<(u64, Vec<String>)>,
     pub(crate) metrics: MetricsSnapshot,
     pub(crate) node_delays: HashMap<String, u64>,
     pub(crate) delay_testing: HashSet<String>,
-    pub(crate) connection_cursor: Option<Option<String>>,
     pub(crate) up_speed: f64,
     pub(crate) down_speed: f64,
     pub(crate) last_totals: Option<(u64, u64, Instant)>,
@@ -29,11 +27,9 @@ impl Default for MetricsState {
     fn default() -> Self {
         Self {
             nodes: Vec::new(),
-            auto_tags_cache: None,
             metrics: MetricsSnapshot::default(),
             node_delays: HashMap::new(),
             delay_testing: HashSet::new(),
-            connection_cursor: None,
             up_speed: 0.0,
             down_speed: 0.0,
             last_totals: None,
