@@ -126,6 +126,16 @@ pub struct ParseOutcome {
     pub unsupported: Vec<UnsupportedNode>,
 }
 
+fn outcome_from_parts(nodes: Vec<Node>, unsupported: Vec<(String, String)>) -> ParseOutcome {
+    ParseOutcome {
+        nodes,
+        unsupported: unsupported
+            .into_iter()
+            .map(|(name, reason)| UnsupportedNode { name, reason })
+            .collect(),
+    }
+}
+
 pub fn detect_and_parse(body: &str, source: &str) -> Result<ParseOutcome, String> {
     let trimmed = body.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
@@ -158,13 +168,7 @@ pub fn detect_and_parse(body: &str, source: &str) -> Result<ParseOutcome, String
                     .is_some_and(|mapping| mapping.contains_key("proxies"));
                 if has_proxies {
                     let (nodes, unsupported) = parse_clash_document(&document, source)?;
-                    return Ok(ParseOutcome {
-                        nodes,
-                        unsupported: unsupported
-                            .into_iter()
-                            .map(|(name, reason)| UnsupportedNode { name, reason })
-                            .collect(),
-                    });
+                    return Ok(outcome_from_parts(nodes, unsupported));
                 }
             }
             Err(err) => yaml_error = Some(err.to_string()),
@@ -185,13 +189,7 @@ pub fn detect_and_parse(body: &str, source: &str) -> Result<ParseOutcome, String
         if decoded.contains("://") {
             let (nodes, unsupported) = parse_uri_list(&decoded, source)?;
             if !nodes.is_empty() || !unsupported.is_empty() {
-                return Ok(ParseOutcome {
-                    nodes,
-                    unsupported: unsupported
-                        .into_iter()
-                        .map(|(name, reason)| UnsupportedNode { name, reason })
-                        .collect(),
-                });
+                return Ok(outcome_from_parts(nodes, unsupported));
             }
         }
     }
@@ -199,13 +197,7 @@ pub fn detect_and_parse(body: &str, source: &str) -> Result<ParseOutcome, String
     if trimmed.contains("://") {
         let (nodes, unsupported) = parse_uri_list(trimmed, source)?;
         if !nodes.is_empty() || !unsupported.is_empty() {
-            return Ok(ParseOutcome {
-                nodes,
-                unsupported: unsupported
-                    .into_iter()
-                    .map(|(name, reason)| UnsupportedNode { name, reason })
-                    .collect(),
-            });
+            return Ok(outcome_from_parts(nodes, unsupported));
         }
     }
 
