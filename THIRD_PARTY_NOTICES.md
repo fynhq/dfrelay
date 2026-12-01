@@ -21,7 +21,7 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 
 | Crate | Version | License |
 |---|---|---|
-| `allocator-api2` | `0.2.21` | MIT OR Apache-2.0 |
+| `allocator-api2` | `0.2.22` | MIT OR Apache-2.0 |
 | `annotate-snippets` | `0.12.18` | MIT OR Apache-2.0 |
 | `anstyle` | `1.0.14` | MIT OR Apache-2.0 |
 | `anyhow` | `1.0.105` | MIT OR Apache-2.0 |
@@ -36,20 +36,20 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `by_address` | `1.2.1` | MIT OR Apache-2.0 |
 | `bytes` | `1.12.2` | MIT |
 | `castaway` | `0.2.4` | MIT |
-| `cc` | `1.11.3` | MIT OR Apache-2.0 |
+| `cc` | `1.12.0` | MIT OR Apache-2.0 |
 | `cfg-if` | `1.0.5` | MIT OR Apache-2.0 |
 | `cfg_aliases` | `0.2.2` | MIT |
 | `chacha20` | `0.10.2` | MIT OR Apache-2.0 |
-| `clap` | `4.6.9` | MIT OR Apache-2.0 |
-| `clap_builder` | `4.6.7` | MIT OR Apache-2.0 |
+| `clap` | `4.6.10` | MIT OR Apache-2.0 |
+| `clap_builder` | `4.6.10` | MIT OR Apache-2.0 |
 | `clap_derive` | `4.6.9` | MIT OR Apache-2.0 |
 | `clap_lex` | `1.1.2` | MIT OR Apache-2.0 |
 | `compact_str` | `0.9.1` | MIT |
-| `constant_time_eq` | `0.6.1` | CC0-1.0 OR MIT-0 OR Apache-2.0 |
+| `constant_time_eq` | `0.6.2` | CC0-1.0 OR MIT-0 OR Apache-2.0 |
 | `convert_case` | `0.10.0` | MIT |
 | `core_detect` | `1.0.0` | MIT/Apache-2.0 |
 | `cpufeatures` | `0.3.1` | MIT OR Apache-2.0 |
-| `crc32fast` | `1.5.5` | MIT OR Apache-2.0 |
+| `crc32fast` | `1.5.6` | MIT OR Apache-2.0 |
 | `critical-section` | `1.2.0` | MIT OR Apache-2.0 |
 | `crossterm` | `0.29.0` | MIT |
 | `crossterm_winapi` | `0.9.1` | MIT |
@@ -70,7 +70,7 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `errno` | `0.3.15` | MIT OR Apache-2.0 |
 | `fastrand` | `2.5.0` | Apache-2.0 OR MIT |
 | `filetime` | `0.2.30` | MIT/Apache-2.0 |
-| `find-msvc-tools` | `0.1.15` | MIT OR Apache-2.0 |
+| `find-msvc-tools` | `0.1.16` | MIT OR Apache-2.0 |
 | `flate2` | `1.1.11` | MIT OR Apache-2.0 |
 | `foldhash` | `0.2.0` | Zlib |
 | `form_urlencoded` | `1.2.3` | MIT OR Apache-2.0 |
@@ -87,7 +87,7 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `http-body` | `1.1.0` | MIT |
 | `http-body-util` | `0.1.5` | MIT |
 | `httparse` | `1.10.1` | MIT OR Apache-2.0 |
-| `hyper` | `1.12.0` | MIT |
+| `hyper` | `1.13.0` | MIT |
 | `hyper-rustls` | `0.27.10` | Apache-2.0 OR ISC OR MIT |
 | `hyper-util` | `0.1.21` | MIT |
 | `icu_collections` | `2.4.0` | Unicode-3.0 |
@@ -104,12 +104,12 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `indexmap` | `2.14.2` | Apache-2.0 OR MIT |
 | `indoc` | `2.0.8` | MIT OR Apache-2.0 |
 | `instability` | `0.3.14` | MIT |
-| `ipnet` | `2.12.2` | MIT OR Apache-2.0 |
+| `ipnet` | `2.12.3` | MIT OR Apache-2.0 |
 | `itertools` | `0.14.0` | MIT OR Apache-2.0 |
 | `itoa` | `1.0.19` | MIT OR Apache-2.0 |
-| `jiff` | `1.0.2` | Unlicense OR MIT |
-| `jiff-core` | `1.0.1` | Unlicense OR MIT |
-| `jiff-static` | `1.0.2` | Unlicense OR MIT |
+| `jiff` | `1.0.3` | Unlicense OR MIT |
+| `jiff-core` | `1.0.2` | Unlicense OR MIT |
+| `jiff-static` | `1.0.3` | Unlicense OR MIT |
 | `jiff-tzdb` | `1.0.0` | Unlicense OR MIT |
 | `jiff-tzdb-platform` | `1.0.0` | Unlicense OR MIT |
 | `js-sys` | `0.3.107` | MIT OR Apache-2.0 |
@@ -120,7 +120,7 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `line-clipping` | `0.3.8` | MIT OR Apache-2.0 |
 | `linux-raw-sys` | `0.12.1` | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | `litemap` | `0.8.3` | Unicode-3.0 |
-| `litrs` | `1.0.1` | MIT OR Apache-2.0 |
+| `litrs` | `1.1.0` | MIT OR Apache-2.0 |
 | `lock_api` | `0.4.14` | MIT OR Apache-2.0 |
 | `log` | `0.4.35` | MIT OR Apache-2.0 |
 | `lru` | `0.18.5` | MIT |
@@ -208,9 +208,9 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `tokio` | `1.54.1` | MIT |
 | `tokio-macros` | `2.7.2` | MIT |
 | `tokio-rustls` | `0.26.6` | MIT OR Apache-2.0 |
-| `toml` | `1.2.2+spec-1.1.0` | MIT OR Apache-2.0 |
+| `toml` | `1.2.3+spec-1.1.0` | MIT OR Apache-2.0 |
 | `toml_datetime` | `1.1.3+spec-1.1.0` | MIT OR Apache-2.0 |
-| `toml_parser` | `1.1.6+spec-1.1.0` | MIT OR Apache-2.0 |
+| `toml_parser` | `1.1.7+spec-1.1.0` | MIT OR Apache-2.0 |
 | `toml_writer` | `1.2.0+spec-1.1.0` | MIT OR Apache-2.0 |
 | `tower` | `0.5.3` | MIT |
 | `tower-http` | `0.6.11` | MIT |
@@ -241,7 +241,9 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `winapi` | `0.3.9` | MIT/Apache-2.0 |
 | `winapi-i686-pc-windows-gnu` | `0.4.0` | MIT/Apache-2.0 |
 | `winapi-x86_64-pc-windows-gnu` | `0.4.0` | MIT/Apache-2.0 |
+| `windows-link` | `0.101.0` | MIT OR Apache-2.0 |
 | `windows-link` | `0.2.1` | MIT OR Apache-2.0 |
+| `windows-sys` | `0.101.0` | MIT OR Apache-2.0 |
 | `windows-sys` | `0.52.0` | MIT OR Apache-2.0 |
 | `windows-sys` | `0.61.2` | MIT OR Apache-2.0 |
 | `windows-targets` | `0.52.6` | MIT OR Apache-2.0 |
@@ -264,8 +266,8 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `zerotrie` | `0.2.5` | Unicode-3.0 |
 | `zerovec` | `0.11.9` | Unicode-3.0 |
 | `zerovec-derive` | `0.11.7` | Unicode-3.0 |
-| `zip` | `9.8.2` | MIT |
-| `zlib-rs` | `0.6.8` | Zlib |
+| `zip` | `9.9.0` | MIT |
+| `zlib-rs` | `0.6.9` | Zlib |
 | `zmij` | `1.0.23` | MIT |
 
 ## Common license texts
