@@ -6,7 +6,7 @@ use super::outbound::{
     ensure_hysteria2_obfs, ensure_shadowsocks_method, ensure_tuic_congestion,
     ensure_tuic_udp_relay_mode, ensure_uuid, ensure_vless_flow, ensure_vmess_security,
 };
-use super::parse_clash::{parse_clash_document, parse_yaml_value};
+use super::parse_clash::{parse_clash_proxies, parse_yaml_document};
 use super::parse_uri::{decode_base64_text, parse_uri_list};
 
 const MAX_YAML_ALIASES: usize = 0;
@@ -150,10 +150,8 @@ pub fn detect_and_parse(body: &str, source: &str) -> Result<ParseOutcome, String
     }
 
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
-            if let Some(outcome) = parse_sing_box_json(&value, source)? {
-                return Ok(outcome);
-            }
+        if let Some(outcome) = parse_sing_box_body(trimmed, source)? {
+            return Ok(outcome);
         }
     }
 
@@ -161,13 +159,13 @@ pub fn detect_and_parse(body: &str, source: &str) -> Result<ParseOutcome, String
     let alias_error = ensure_alias_budget(trimmed).err();
     let mut yaml_error = None;
     if alias_error.is_none() {
-        match parse_yaml_value(trimmed) {
+        match parse_yaml_document(trimmed) {
             Ok(document) => {
-                let has_proxies = document
-                    .as_object()
-                    .is_some_and(|mapping| mapping.contains_key("proxies"));
-                if has_proxies {
-                    let (nodes, unsupported) = parse_clash_document(&document, source)?;
+                if document.proxies.is_present() {
+                    let Some(proxies) = document.proxies.as_array() else {
+                        return Err("Clash YAML has no proxies list".to_string());
+                    };
+                    let (nodes, unsupported) = parse_clash_proxies(proxies, source)?;
                     return Ok(outcome_from_parts(nodes, unsupported));
                 }
             }
@@ -285,14 +283,32 @@ fn validate_sing_box_node(
     Ok(())
 }
 
-fn parse_sing_box_json(value: &Value, source: &str) -> Result<Option<ParseOutcome>, String> {
-    let Some(outbounds) = value
-        .get("outbounds")
-        .and_then(Value::as_array)
-        .or_else(|| value.as_array())
-    else {
+fn parse_sing_box_body(text: &str, source: &str) -> Result<Option<ParseOutcome>, String> {
+    #[derive(Deserialize)]
+    struct Document {
+        #[serde(default)]
+        outbounds: Option<Value>,
+    }
+
+    if text.starts_with('{') {
+        let Ok(document) = serde_json::from_str::<Document>(text) else {
+            return Ok(None);
+        };
+        let Some(outbounds) = document.outbounds.as_ref().and_then(Value::as_array) else {
+            return Ok(None);
+        };
+        return parse_sing_box_outbounds(outbounds, source);
+    }
+    let Ok(outbounds) = serde_json::from_str::<Vec<Value>>(text) else {
         return Ok(None);
     };
+    parse_sing_box_outbounds(&outbounds, source)
+}
+
+fn parse_sing_box_outbounds(
+    outbounds: &[Value],
+    source: &str,
+) -> Result<Option<ParseOutcome>, String> {
     let mut nodes = Vec::new();
     let mut unsupported = Vec::new();
     for outbound in outbounds {
@@ -404,6 +420,41 @@ mod tests {
             "test",
         )
         .unwrap();
+        assert_eq!(outcome.nodes.len(), 1);
+    }
+
+    #[test]
+    fn clash_ignores_unrelated_sections() {
+        let outcome = detect_and_parse(
+            "proxies:\n  - name: a\n    type: ss\n    server: example.com\n    port: 443\n    cipher: aes-128-gcm\n    password: p\nproxy-groups:\n  - name: auto\n    type: url-test\n    proxies: [a]\nrules:\n  - DOMAIN-SUFFIX,example.com,DIRECT\n",
+            "test",
+        )
+        .unwrap();
+        assert_eq!(outcome.nodes.len(), 1);
+    }
+
+    #[test]
+    fn clash_with_null_proxies_still_errors() {
+        let err = detect_and_parse("proxies:\nrules:\n  - MATCH,DIRECT\n", "test").unwrap_err();
+        assert!(err.contains("no proxies list"), "{err}");
+    }
+
+    #[test]
+    fn sing_box_json_ignores_route_and_dns() {
+        let body = serde_json::json!({
+            "outbounds": [{
+                "type": "shadowsocks",
+                "tag": "a",
+                "server": "example.com",
+                "server_port": 443,
+                "method": "aes-128-gcm",
+                "password": "p"
+            }],
+            "route": {"rules": [{"domain_suffix": ["example.com"], "outbound": "a"}]},
+            "dns": {"servers": [{"tag": "dns", "address": "1.1.1.1"}]}
+        })
+        .to_string();
+        let outcome = detect_and_parse(&body, "test").unwrap();
         assert_eq!(outcome.nodes.len(), 1);
     }
 

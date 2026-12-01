@@ -1,3 +1,4 @@
+use std::io::{BufWriter, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
 use std::path::Path;
 use std::process::Stdio;
@@ -206,8 +207,13 @@ fn write_candidate(
 ) -> Result<std::path::PathBuf, SupervisorError> {
     fsutil::ensure_owned_private_dir(&paths.runtime_dir)?;
     let candidate = paths.runtime_config().with_extension(suffix);
-    let generated = serde_json::to_string_pretty(generated)?;
-    fsutil::write_private_file(&candidate, generated.as_bytes())?;
+    let mut file = fsutil::open_private_file(&candidate, false)?;
+    {
+        let mut writer = BufWriter::new(&mut file);
+        serde_json::to_writer_pretty(&mut writer, generated)?;
+        writer.flush()?;
+    }
+    file.sync_all()?;
     Ok(candidate)
 }
 

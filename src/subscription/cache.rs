@@ -1,4 +1,6 @@
-use std::fs;
+use std::borrow::Cow;
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -29,35 +31,53 @@ struct CachedSubscription {
     unsupported_count: usize,
 }
 
+// Borrowed mirror of CacheFile so saving neither clones nodes nor builds a full JSON string.
+#[derive(Serialize)]
+struct CacheFileRef<'a> {
+    version: u32,
+    subscriptions: Vec<CachedSubscriptionRef<'a>>,
+}
+
+#[derive(Serialize)]
+struct CachedSubscriptionRef<'a> {
+    id: &'a str,
+    url_hash: Cow<'a, str>,
+    last_updated: Option<&'a str>,
+    nodes: &'a [Node],
+    unsupported_count: usize,
+}
+
 pub fn load(path: &Path, configs: &[SubscriptionConfig]) -> Vec<SubscriptionRuntime> {
-    let Ok(text) = fs::read_to_string(path) else {
+    let Ok(file) = File::open(path) else {
         return Vec::new();
     };
-    let Ok(cache) = serde_json::from_str::<CacheFile>(&text) else {
+    let Ok(cache) = serde_json::from_reader::<_, CacheFile>(BufReader::new(file)) else {
         return Vec::new();
     };
     if cache.version != CACHE_VERSION {
         return Vec::new();
     }
+    let mut remaining = cache.subscriptions;
     configs
         .iter()
         .filter(|config| config.enabled)
         .filter_map(|config| {
-            let cached = cache
-                .subscriptions
+            let hash = url_hash(&config.url);
+            let index = remaining
                 .iter()
-                .find(|item| item.id == config.id && item.url_hash == url_hash(&config.url))?;
+                .position(|item| item.id == config.id && item.url_hash == hash)?;
+            let cached = remaining.swap_remove(index);
             if cached.nodes.is_empty() {
                 return None;
             }
-            let mut nodes = cached.nodes.clone();
+            let mut nodes = cached.nodes;
             super::rename_source(&mut nodes, &config.name);
             Some(SubscriptionRuntime {
                 config: config.clone(),
-                source_url_hash: Some(cached.url_hash.clone()),
+                source_url_hash: Some(cached.url_hash),
                 nodes,
                 unsupported_count: cached.unsupported_count,
-                last_updated: cached.last_updated.clone(),
+                last_updated: cached.last_updated,
                 error: None,
                 stale: true,
             })
@@ -72,24 +92,28 @@ pub fn save(path: &Path, runtimes: &[SubscriptionRuntime]) -> std::io::Result<()
     {
         fsutil::ensure_private_dir(parent)?;
     }
-    let cache = CacheFile {
+    let cache = CacheFileRef {
         version: CACHE_VERSION,
         subscriptions: runtimes
             .iter()
-            .map(|runtime| CachedSubscription {
-                id: runtime.config.id.clone(),
-                url_hash: runtime
-                    .source_url_hash
-                    .clone()
-                    .unwrap_or_else(|| url_hash(&runtime.config.url)),
-                last_updated: runtime.last_updated.clone(),
-                nodes: runtime.nodes.clone(),
+            .map(|runtime| CachedSubscriptionRef {
+                id: runtime.config.id.as_str(),
+                url_hash: match runtime.source_url_hash.as_deref() {
+                    Some(hash) => Cow::Borrowed(hash),
+                    None => Cow::Owned(url_hash(&runtime.config.url)),
+                },
+                last_updated: runtime.last_updated.as_deref(),
+                nodes: &runtime.nodes,
                 unsupported_count: runtime.unsupported_count,
             })
             .collect(),
     };
-    let text = serde_json::to_string(&cache).map_err(std::io::Error::other)?;
-    fsutil::write_private_atomic(path, text.as_bytes())
+    fsutil::write_private_atomic_with(path, |file| {
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer(&mut writer, &cache).map_err(std::io::Error::other)?;
+        writer.flush()?;
+        Ok(())
+    })
 }
 
 pub(super) fn url_hash(url: &str) -> String {
@@ -100,6 +124,7 @@ pub(super) fn url_hash(url: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::fs;
     use tempfile::TempDir;
 
     fn config(id: &str, url: &str) -> SubscriptionConfig {

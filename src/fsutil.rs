@@ -94,6 +94,13 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_private_atomic_with(path, |file| file.write_all(bytes))
+}
+
+pub fn write_private_atomic_with<F>(path: &Path, write: F) -> io::Result<()>
+where
+    F: FnOnce(&mut File) -> io::Result<()>,
+{
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path
         .file_name()
@@ -102,7 +109,12 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp = parent.join(format!(".{name}.{}.{counter}.tmp", std::process::id()));
     let result = (|| {
-        write_private_file(&temp, bytes)?;
+        {
+            let mut file = open_private_file(&temp, false)?;
+            write(&mut file)?;
+            file.flush()?;
+            file.sync_all()?;
+        }
         fs::rename(&temp, path)?;
         #[cfg(unix)]
         {

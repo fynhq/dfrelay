@@ -1,6 +1,7 @@
 use std::fs;
-use std::io::{self, Cursor, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use jiff::ZonedDateTime;
@@ -74,11 +75,30 @@ pub enum BinaryError {
     Io(#[from] std::io::Error),
 }
 
-struct VerifiedAsset(Vec<u8>);
+// The verified asset stays on disk so a large download never sits in memory.
+struct TempAsset {
+    path: PathBuf,
+}
 
-impl AsRef<[u8]> for VerifiedAsset {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
+static ASSET_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+impl TempAsset {
+    fn create(dir: &Path) -> io::Result<(Self, fs::File)> {
+        fsutil::ensure_owned_private_dir(dir)?;
+        let counter = ASSET_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".asset-{}.{}.tmp", std::process::id(), counter));
+        let file = fsutil::open_private_file(&path, false)?;
+        Ok((Self { path }, file))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempAsset {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -98,7 +118,24 @@ impl BinaryManager {
     }
 
     pub fn recover_install(&self) {
+        self.remove_stale_assets();
         self.recover_interrupted_install(&self.paths.binary(), &self.paths.previous_binary());
+    }
+
+    // Downloads stream through a temp asset; remove ones left by a crash.
+    fn remove_stale_assets(&self) {
+        let Ok(entries) = fs::read_dir(&self.paths.bin_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.starts_with(".asset-") && name.ends_with(".tmp") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
 
     pub fn metadata(&self) -> Option<BinaryMetadata> {
@@ -210,8 +247,8 @@ impl BinaryManager {
         asset: &ReleaseAsset,
         logger: &Logger,
     ) -> Result<BinaryMetadata, BinaryError> {
-        let bytes = download_and_verify(client, url, digest).await?;
-        self.install_archive(&bytes, asset, digest, true, logger)
+        let verified = download_and_verify(client, url, digest, &self.paths.bin_dir).await?;
+        self.install_archive(verified.path(), asset, digest, true, logger)
             .await
     }
 
@@ -250,10 +287,9 @@ impl BinaryManager {
         if fs::metadata(path)?.len() > MAX_MANUAL_BYTES {
             return Err(BinaryError::Archive("manual file is too large".to_string()));
         }
-        let bytes = fs::read(path)?;
         let checksum = read_sidecar_checksum(path)?;
         if let Some(expected) = checksum.as_deref() {
-            let actual = sha256_hex(&bytes);
+            let actual = sha256_file(path)?;
             if !actual.eq_ignore_ascii_case(expected) {
                 return Err(BinaryError::DigestMismatch {
                     expected: expected.to_string(),
@@ -261,7 +297,7 @@ impl BinaryManager {
                 });
             }
         }
-        let (temp, actual_version) = self.prepare_temp_binary(path, &bytes).await?;
+        let (temp, actual_version) = self.prepare_temp_binary(path, path).await?;
         let verified = checksum.is_some();
         let metadata = self.install_temp_binary(
             &temp,
@@ -344,14 +380,14 @@ impl BinaryManager {
 
     async fn install_archive(
         &self,
-        bytes: &VerifiedAsset,
+        archive: &Path,
         asset: &ReleaseAsset,
         digest: &str,
         verified: bool,
         logger: &Logger,
     ) -> Result<BinaryMetadata, BinaryError> {
         let (temp, version) = self
-            .prepare_temp_binary(Path::new(&asset.name), bytes.as_ref())
+            .prepare_temp_binary(Path::new(&asset.name), archive)
             .await?;
         if version != asset.version {
             let _ = fs::remove_file(&temp);
@@ -373,10 +409,9 @@ impl BinaryManager {
     async fn prepare_temp_binary(
         &self,
         name: &Path,
-        bytes: &[u8],
+        source: &Path,
     ) -> Result<(PathBuf, String), BinaryError> {
-        let binary = extract_binary_bytes(name, bytes)?;
-        let temp = self.write_temp_binary(&binary)?;
+        let temp = self.extract_temp_binary(name, source)?;
         let version = match self.version(&temp).await {
             Ok(version) => version,
             Err(err) => {
@@ -420,15 +455,56 @@ impl BinaryManager {
             .map_err(BinaryError::Check)
     }
 
+    // Stream the archive entry straight to disk; only buffers stay resident.
+    fn extract_temp_binary(&self, name: &Path, source: &Path) -> Result<PathBuf, BinaryError> {
+        fsutil::ensure_owned_private_dir(&self.paths.bin_dir)?;
+        let temp = self.paths.bin_dir.join("sing-box.new");
+        let result = (|| -> Result<(), BinaryError> {
+            let mut reader = BufReader::new(fs::File::open(source)?);
+            let file = fsutil::open_private_file(&temp, false)?;
+            let mut writer = BufWriter::new(file);
+            let lower = name
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+                crate::archive::extract_tar_gz_entry_to(
+                    &mut reader,
+                    "sing-box",
+                    &mut writer,
+                    MAX_MANUAL_BYTES,
+                    "archive entry is too large",
+                )
+                .map_err(BinaryError::Archive)?;
+            } else if lower.ends_with(".zip") {
+                extract_zip_to(reader, &mut writer, MAX_MANUAL_BYTES)?;
+            } else {
+                crate::archive::copy_limited(
+                    &mut reader,
+                    &mut writer,
+                    MAX_MANUAL_BYTES,
+                    "manual file is too large",
+                )
+                .map_err(BinaryError::Archive)?;
+            }
+            writer.flush()?;
+            writer.get_ref().sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = result {
+            let _ = fs::remove_file(&temp);
+            return Err(err);
+        }
+        fsutil::set_executable(&temp)?;
+        Ok(temp)
+    }
+
+    #[cfg(test)]
     fn write_temp_binary(&self, bytes: &[u8]) -> Result<PathBuf, BinaryError> {
         fsutil::ensure_owned_private_dir(&self.paths.bin_dir)?;
         let temp = self.paths.bin_dir.join("sing-box.new");
-        {
-            let mut file = fsutil::open_private_file(&temp, false)?;
-            file.write_all(bytes)?;
-            file.flush()?;
-            file.sync_all()?;
-        }
+        fsutil::write_private_file(&temp, bytes)?;
         fsutil::set_executable(&temp)?;
         Ok(temp)
     }
@@ -981,7 +1057,8 @@ async fn download_and_verify(
     client: &Client,
     url: &str,
     expected_digest: &str,
-) -> Result<VerifiedAsset, BinaryError> {
+    dir: &Path,
+) -> Result<TempAsset, BinaryError> {
     let mut response = client
         .get(url)
         .send()
@@ -996,21 +1073,29 @@ async fn download_and_verify(
             "download redirected to a non-HTTPS URL".to_string(),
         ));
     }
-    let mut bytes = Vec::new();
+    let (asset, file) = TempAsset::create(dir)?;
+    let mut writer = BufWriter::new(file);
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut total = 0usize;
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|err| BinaryError::Network(err.to_string()))?
     {
-        if bytes.len().saturating_add(chunk.len()) > MAX_ASSET_BYTES {
+        if total.saturating_add(chunk.len()) > MAX_ASSET_BYTES {
             return Err(BinaryError::Archive("asset is too large".to_string()));
         }
-        bytes.extend_from_slice(&chunk);
+        if total == 0 && chunk.starts_with(b"<") {
+            return Err(BinaryError::Archive("asset looks like HTML".to_string()));
+        }
+        context.update(&chunk);
+        writer.write_all(&chunk)?;
+        total += chunk.len();
     }
-    if bytes.starts_with(b"<") {
-        return Err(BinaryError::Archive("asset looks like HTML".to_string()));
-    }
-    let actual = sha256_hex(&bytes);
+    writer.flush()?;
+    writer.get_ref().sync_all()?;
+    drop(writer);
+    let actual = crate::hex::encode(context.finish().as_ref());
     let expected = expected_digest.trim_start_matches("sha256:");
     if !actual.eq_ignore_ascii_case(expected) {
         return Err(BinaryError::DigestMismatch {
@@ -1018,41 +1103,20 @@ async fn download_and_verify(
             actual,
         });
     }
-    Ok(VerifiedAsset(bytes))
+    Ok(asset)
 }
 
-fn extract_binary_bytes(path: &Path, bytes: &[u8]) -> Result<Vec<u8>, BinaryError> {
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
-        extract_tar_gz(bytes)
-    } else if name.ends_with(".zip") {
-        extract_zip(bytes)
-    } else {
-        Ok(bytes.to_vec())
-    }
-}
-
-fn extract_tar_gz(bytes: &[u8]) -> Result<Vec<u8>, BinaryError> {
-    crate::archive::extract_tar_gz_entry(
-        bytes,
-        "sing-box",
-        MAX_MANUAL_BYTES,
-        "archive entry is too large",
-    )
-    .map_err(BinaryError::Archive)
-}
-
-fn extract_zip(bytes: &[u8]) -> Result<Vec<u8>, BinaryError> {
-    let reader = Cursor::new(bytes);
+// Stream the zip entry straight to the destination writer.
+fn extract_zip_to<R: Read + io::Seek, W: Write>(
+    reader: R,
+    writer: &mut W,
+    max: u64,
+) -> Result<(), BinaryError> {
     let mut archive =
         zip::ZipArchive::new(reader).map_err(|err| BinaryError::Archive(err.to_string()))?;
-    let mut found: Option<Vec<u8>> = None;
+    let mut found = false;
     for index in 0..archive.len() {
-        let entry = archive
+        let mut entry = archive
             .by_index(index)
             .map_err(|err| BinaryError::Archive(err.to_string()))?;
         let Some(path) = entry.enclosed_name() else {
@@ -1065,22 +1129,42 @@ fn extract_zip(bytes: &[u8]) -> Result<Vec<u8>, BinaryError> {
             continue;
         }
         let size = entry.size();
-        if size > MAX_MANUAL_BYTES {
+        if size > max {
             return Err(BinaryError::Archive("zip entry is too large".to_string()));
         }
-        if found.is_some() {
+        if found {
             return Err(BinaryError::Archive(
                 "archive contains multiple sing-box files".to_string(),
             ));
         }
-        let binary =
-            crate::archive::read_limited(entry, size, MAX_MANUAL_BYTES, "zip entry is too large")
-                .map_err(BinaryError::Archive)?;
-        found = Some(binary);
+        found = true;
+        crate::archive::copy_limited(&mut entry, writer, max, "zip entry is too large")
+            .map_err(BinaryError::Archive)?;
     }
-    found.ok_or_else(|| BinaryError::Archive("sing-box not found in archive".to_string()))
+    if found {
+        Ok(())
+    } else {
+        Err(BinaryError::Archive(
+            "sing-box not found in archive".to_string(),
+        ))
+    }
 }
 
+fn sha256_file(path: &Path) -> io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        context.update(&buffer[..read]);
+    }
+    Ok(crate::hex::encode(context.finish().as_ref()))
+}
+
+#[cfg(test)]
 pub fn sha256_hex(bytes: &[u8]) -> String {
     crate::hex::encode(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
 }
@@ -1162,8 +1246,27 @@ fn read_sidecar_checksum(path: &Path) -> Result<Option<String>, BinaryError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Cursor, Write};
     use tempfile::TempDir;
+
+    fn extract_tar_gz(bytes: &[u8]) -> Result<Vec<u8>, BinaryError> {
+        let mut out = Vec::new();
+        crate::archive::extract_tar_gz_entry_to(
+            bytes,
+            "sing-box",
+            &mut out,
+            MAX_MANUAL_BYTES,
+            "archive entry is too large",
+        )
+        .map_err(BinaryError::Archive)?;
+        Ok(out)
+    }
+
+    fn extract_zip(bytes: &[u8]) -> Result<Vec<u8>, BinaryError> {
+        let mut out = Vec::new();
+        extract_zip_to(Cursor::new(bytes), &mut out, MAX_MANUAL_BYTES)?;
+        Ok(out)
+    }
 
     #[test]
     fn asset_names_cover_release_targets() {
@@ -1441,6 +1544,23 @@ mod tests {
         manager.recover_install();
         assert_eq!(manager.locate(), Some(paths.binary()));
         assert_eq!(fs::read(paths.binary()).unwrap(), b"v1");
+    }
+
+    #[test]
+    fn recover_install_removes_stale_asset_files() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure().unwrap();
+        let manager = BinaryManager::new(paths.clone());
+        let stale = paths.bin_dir.join(".asset-1.2.tmp");
+        fs::write(&stale, b"partial").unwrap();
+        let keep = paths.bin_dir.join("sing-box.new");
+        fs::write(&keep, b"extracted").unwrap();
+
+        manager.recover_install();
+
+        assert!(!stale.exists());
+        assert!(keep.exists());
     }
 
     #[test]
@@ -1763,6 +1883,103 @@ mod tests {
             normalize_proxy_url("https://proxy.example:8443"),
             "https://proxy.example:8443"
         );
+    }
+
+    #[test]
+    fn file_digest_matches_in_memory_digest() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("blob");
+        let data: Vec<u8> = (0..200_000u32).map(|index| (index % 251) as u8).collect();
+        fs::write(&path, &data).unwrap();
+        assert_eq!(sha256_file(&path).unwrap(), sha256_hex(&data));
+    }
+
+    #[test]
+    fn temp_asset_is_removed_on_drop() {
+        let dir = TempDir::new().unwrap();
+        let path = {
+            let (asset, _file) = TempAsset::create(dir.path()).unwrap();
+            asset.path().to_path_buf()
+        };
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn installs_verified_archive_from_inbox() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure().unwrap();
+        let manager = BinaryManager::new(paths.clone());
+        let logger = test_logger(&paths);
+        let script = fake_binary_script("1.15.0");
+        let bytes = zip_bytes(&[("sing-box", script.as_bytes(), None)]);
+        let archive = paths.inbox_dir.join("sing-box-1.15.0.zip");
+        fs::write(&archive, &bytes).unwrap();
+        fs::write(format!("{}.sha256", archive.display()), sha256_hex(&bytes)).unwrap();
+
+        let metadata = manager.install_from_inbox(&archive, &logger).await.unwrap();
+
+        assert!(metadata.verified);
+        assert_eq!(metadata.version, "1.15.0");
+        assert_eq!(manager.version(&paths.binary()).await.unwrap(), "1.15.0");
+    }
+
+    #[tokio::test]
+    async fn rejects_inbox_archive_with_wrong_checksum() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure().unwrap();
+        let manager = BinaryManager::new(paths.clone());
+        let logger = test_logger(&paths);
+        let script = fake_binary_script("1.15.0");
+        let bytes = zip_bytes(&[("sing-box", script.as_bytes(), None)]);
+        let archive = paths.inbox_dir.join("sing-box-1.15.0.zip");
+        fs::write(&archive, &bytes).unwrap();
+        fs::write(format!("{}.sha256", archive.display()), "0".repeat(64)).unwrap();
+
+        let err = manager
+            .install_from_inbox(&archive, &logger)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, BinaryError::DigestMismatch { .. }));
+        assert!(!paths.binary().exists());
+    }
+
+    #[test]
+    fn extracts_large_archive_entry_to_disk() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure().unwrap();
+        let manager = BinaryManager::new(paths);
+        let archive_path = dir.path().join("sing-box-1.99.0.tar.gz");
+        let size = 16 * 1024 * 1024u64;
+        {
+            let file = fs::File::create(&archive_path).unwrap();
+            let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            {
+                let mut builder = tar::Builder::new(&mut encoder);
+                let mut header = tar::Header::new_gnu();
+                header.set_size(size);
+                header.set_mode(0o755);
+                header.set_cksum();
+                builder
+                    .append_data(
+                        &mut header,
+                        "sing-box",
+                        std::io::Read::take(std::io::repeat(0), size),
+                    )
+                    .unwrap();
+                builder.finish().unwrap();
+            }
+            encoder.finish().unwrap();
+        }
+
+        let temp = manager
+            .extract_temp_binary(Path::new("sing-box-1.99.0.tar.gz"), &archive_path)
+            .unwrap();
+
+        assert_eq!(fs::metadata(&temp).unwrap().len(), size);
     }
 
     #[test]

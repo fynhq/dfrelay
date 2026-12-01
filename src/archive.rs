@@ -1,4 +1,4 @@
-use std::io::{self, Cursor, Read};
+use std::io::{self, Read, Write};
 
 use flate2::read::GzDecoder;
 
@@ -6,26 +6,40 @@ use flate2::read::GzDecoder;
 // entries that are skipped, so a tar.gz bomb cannot exhaust CPU or disk time.
 const TAR_MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const TAR_MAX_ENTRIES: u64 = 4096;
+const COPY_BUFFER_BYTES: usize = 64 * 1024;
 
-// SECURITY: reject oversized entries and unsafe archive paths; never read beyond the declared size.
-pub(crate) fn read_limited<R: Read>(
-    reader: R,
-    declared_size: u64,
+// SECURITY: stream at most `max` bytes and fail instead of silently truncating.
+pub(crate) fn copy_limited<R: Read, W: Write>(
+    mut reader: R,
+    writer: &mut W,
     max: u64,
     too_large_message: &str,
-) -> Result<Vec<u8>, String> {
-    if declared_size > max {
-        return Err(too_large_message.to_string());
+) -> Result<u64, String> {
+    let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+    let mut copied = 0u64;
+    loop {
+        // Read one byte past the budget so an oversize entry is detected, not truncated.
+        let allowance = max
+            .saturating_add(1)
+            .saturating_sub(copied)
+            .min(buffer.len() as u64) as usize;
+        if allowance == 0 {
+            return Err(too_large_message.to_string());
+        }
+        let read = reader
+            .read(&mut buffer[..allowance])
+            .map_err(io_error_message)?;
+        if read == 0 {
+            return Ok(copied);
+        }
+        if copied.saturating_add(read as u64) > max {
+            return Err(too_large_message.to_string());
+        }
+        writer
+            .write_all(&buffer[..read])
+            .map_err(io_error_message)?;
+        copied += read as u64;
     }
-    let mut bytes = Vec::new();
-    reader
-        .take(max + 1)
-        .read_to_end(&mut bytes)
-        .map_err(io_error_message)?;
-    if bytes.len() as u64 > max {
-        return Err(too_large_message.to_string());
-    }
-    Ok(bytes)
 }
 
 fn io_error_message(err: io::Error) -> String {
@@ -68,15 +82,18 @@ impl<R: Read> Read for LimitedReader<R> {
     }
 }
 
-pub(crate) fn extract_tar_gz_entry(
-    bytes: &[u8],
+// Stream the target entry out of a tar.gz so large binaries never sit in memory.
+pub(crate) fn extract_tar_gz_entry_to<R: Read, W: Write>(
+    reader: R,
     target_name: &str,
+    writer: &mut W,
     max: u64,
     too_large_message: &str,
-) -> Result<Vec<u8>, String> {
-    extract_tar_gz_entry_with_limits(
-        bytes,
+) -> Result<(), String> {
+    extract_tar_gz_entry_to_with_limits(
+        reader,
         target_name,
+        writer,
         max,
         too_large_message,
         TAR_MAX_TOTAL_BYTES,
@@ -84,17 +101,18 @@ pub(crate) fn extract_tar_gz_entry(
     )
 }
 
-fn extract_tar_gz_entry_with_limits(
-    bytes: &[u8],
+fn extract_tar_gz_entry_to_with_limits<R: Read, W: Write>(
+    reader: R,
     target_name: &str,
+    writer: &mut W,
     max: u64,
     too_large_message: &str,
     max_total_bytes: u64,
     max_entries: u64,
-) -> Result<Vec<u8>, String> {
-    let decoder = GzDecoder::new(Cursor::new(bytes));
+) -> Result<(), String> {
+    let decoder = GzDecoder::new(reader);
     let mut archive = tar::Archive::new(LimitedReader::new(decoder, max_total_bytes));
-    let mut found: Option<Vec<u8>> = None;
+    let mut found = false;
     let mut entry_count = 0u64;
     for entry in archive
         .entries()
@@ -128,12 +146,17 @@ fn extract_tar_gz_entry_with_limits(
         if size > max {
             return Err(too_large_message.to_string());
         }
-        if found.is_some() {
+        if found {
             return Err(format!("archive contains multiple {target_name} files"));
         }
-        found = Some(read_limited(entry, size, max, too_large_message)?);
+        found = true;
+        copy_limited(entry, writer, max, too_large_message)?;
     }
-    found.ok_or_else(|| format!("{target_name} not found in archive"))
+    if found {
+        Ok(())
+    } else {
+        Err(format!("{target_name} not found in archive"))
+    }
 }
 
 #[cfg(test)]
@@ -166,38 +189,52 @@ mod tests {
         gz
     }
 
+    fn extract(gz: &[u8], max: u64, total: u64, entries: u64) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        extract_tar_gz_entry_to_with_limits(
+            gz,
+            "sing-box",
+            &mut out,
+            max,
+            "too large",
+            total,
+            entries,
+        )?;
+        Ok(out)
+    }
+
     #[test]
     fn extracts_the_target_within_limits() {
         let gz = tar_gz(&[("readme.txt", 512), ("sing-box", 16)]);
-        let bytes =
-            extract_tar_gz_entry_with_limits(&gz, "sing-box", 4096, "too large", 1 << 20, 16)
-                .unwrap();
+        let bytes = extract(&gz, 4096, 1 << 20, 16).unwrap();
         assert_eq!(bytes.len(), 16);
     }
 
     #[test]
     fn rejects_a_large_skipped_entry_before_the_target() {
         let gz = tar_gz(&[("filler.bin", 128 * 1024), ("sing-box", 16)]);
-        let err =
-            extract_tar_gz_entry_with_limits(&gz, "sing-box", 4096, "too large", 32 * 1024, 16)
-                .unwrap_err();
+        let err = extract(&gz, 4096, 32 * 1024, 16).unwrap_err();
         assert!(err.contains("extraction limit"), "{err}");
     }
 
     #[test]
     fn rejects_a_large_skipped_entry_after_the_target() {
         let gz = tar_gz(&[("sing-box", 16), ("filler.bin", 128 * 1024)]);
-        let err =
-            extract_tar_gz_entry_with_limits(&gz, "sing-box", 4096, "too large", 32 * 1024, 16)
-                .unwrap_err();
+        let err = extract(&gz, 4096, 32 * 1024, 16).unwrap_err();
         assert!(err.contains("extraction limit"), "{err}");
     }
 
     #[test]
     fn rejects_archives_with_too_many_entries() {
         let gz = tar_gz(&[("a", 1), ("b", 1), ("sing-box", 1)]);
-        let err = extract_tar_gz_entry_with_limits(&gz, "sing-box", 4096, "too large", 1 << 20, 2)
-            .unwrap_err();
+        let err = extract(&gz, 4096, 1 << 20, 2).unwrap_err();
         assert!(err.contains("entries"), "{err}");
+    }
+
+    #[test]
+    fn rejects_entries_over_the_size_limit() {
+        let gz = tar_gz(&[("sing-box", 128 * 1024)]);
+        let err = extract(&gz, 32 * 1024, 1 << 20, 16).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
     }
 }
