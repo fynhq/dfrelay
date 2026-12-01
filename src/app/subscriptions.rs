@@ -115,12 +115,8 @@ impl App {
             return false;
         }
         let now = Instant::now();
-        if self
-            .subscription_state
-            .subscription_refresh_retry_at
-            .is_some_and(|at| at > now)
-        {
-            return false;
+        if let Some(retry_at) = self.subscription_state.subscription_refresh_retry_at {
+            return now >= retry_at;
         }
         let interval =
             Duration::from_secs(self.config.subscription_refresh_hours.saturating_mul(3600));
@@ -156,31 +152,32 @@ impl App {
     }
 
     pub(super) fn subscription_tag_diff(&self) -> SubscriptionDiff {
-        if self.proxy_runtime.proxy_node_tags.is_empty() {
+        if self.proxy_runtime.topology.is_empty() {
             return SubscriptionDiff::default();
         }
-        let live: HashSet<&str> = self
-            .proxy_runtime
-            .proxy_node_tags
-            .iter()
-            .map(String::as_str)
-            .collect();
         let next: HashSet<&str> = self
             .metrics_state
             .nodes
             .iter()
             .map(|node| node.tag.as_str())
             .collect();
+        let live: HashSet<&str> = self
+            .proxy_runtime
+            .topology
+            .tags
+            .iter()
+            .map(String::as_str)
+            .collect();
         let auto_now: HashSet<String> = self.auto_candidate_tags().into_iter().collect();
         SubscriptionDiff {
             added: next.difference(&live).count(),
             removed: live.difference(&next).count(),
-            auto_changed: self.proxy_runtime.proxy_auto_tags != auto_now,
+            auto_changed: self.proxy_runtime.topology.auto_tags != auto_now,
         }
     }
 
     pub(super) fn note_subscription_apply(&mut self) {
-        if self.proxy_runtime.proxy_node_tags.is_empty() {
+        if self.proxy_runtime.topology.is_empty() {
             self.subscription_state.pending_refresh_apply = None;
             return;
         }

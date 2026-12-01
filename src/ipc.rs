@@ -1,7 +1,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,6 +30,28 @@ const MAX_LINE_BYTES: usize = 1024 * 1024;
 const MAX_INBOUND_MESSAGES_PER_SECOND: usize = 120;
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const EVENT_QUEUE_SOFT_LIMIT: usize = 512;
+const INPUT_BACKPRESSURE_DELAY: Duration = Duration::from_millis(50);
+
+pub(crate) struct EventQueuePressure {
+    depth: AtomicUsize,
+}
+
+impl EventQueuePressure {
+    pub(crate) fn new() -> Self {
+        Self {
+            depth: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn update(&self, depth: usize) {
+        self.depth.store(depth, Ordering::Relaxed);
+    }
+
+    fn should_defer_input(&self) -> bool {
+        self.depth.load(Ordering::Relaxed) >= EVENT_QUEUE_SOFT_LIMIT
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputCode {
@@ -133,6 +155,11 @@ pub enum ServerMsg {
     Incompatible { expected: u32, got: u32 },
 }
 
+#[derive(Serialize)]
+enum ServerMsgRef<'a> {
+    View(&'a View),
+}
+
 #[derive(Debug, Clone)]
 pub struct Ack {
     pub ok: bool,
@@ -183,7 +210,11 @@ impl ClientTx {
     }
 }
 
-pub fn spawn_listener(listener: UnixListener, events_tx: UnboundedSender<AppEvent>) {
+pub fn spawn_listener(
+    listener: UnixListener,
+    events_tx: UnboundedSender<AppEvent>,
+    pressure: Arc<EventQueuePressure>,
+) {
     tokio::spawn(async move {
         let slots = Arc::new(Semaphore::new(crate::app::MAX_CLIENTS + 8));
         loop {
@@ -193,12 +224,14 @@ pub fn spawn_listener(listener: UnixListener, events_tx: UnboundedSender<AppEven
                         continue;
                     };
                     let events_tx = events_tx.clone();
+                    let pressure = pressure.clone();
                     let id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
                     tokio::spawn(async move {
                         let _permit = permit;
                         if crate::guard::CatchUnwind::new(handle_client(
                             stream,
                             events_tx.clone(),
+                            pressure,
                             id,
                         ))
                         .await
@@ -258,7 +291,12 @@ async fn next_line_limited<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
-async fn handle_client(stream: UnixStream, events_tx: UnboundedSender<AppEvent>, id: u64) {
+async fn handle_client(
+    stream: UnixStream,
+    events_tx: UnboundedSender<AppEvent>,
+    pressure: Arc<EventQueuePressure>,
+    id: u64,
+) {
     let (read_half, write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let viewer = match tokio::time::timeout(
@@ -315,6 +353,10 @@ async fn handle_client(stream: UnixStream, events_tx: UnboundedSender<AppEvent>,
     let mut rate_window = std::time::Instant::now();
     let mut rate_count = 0usize;
     loop {
+        if pressure.should_defer_input() {
+            tokio::time::sleep(INPUT_BACKPRESSURE_DELAY).await;
+            continue;
+        }
         let next = if viewer {
             next_line_limited(&mut reader, MAX_LINE_BYTES).await
         } else {
@@ -379,23 +421,24 @@ async fn write_client(
     id: u64,
 ) {
     loop {
-        let message = tokio::select! {
+        let encoded = tokio::select! {
             biased;
             message = control.recv() => match message {
-                Some(message) => message,
+                Some(message) => serde_json::to_vec(&message),
                 None => break,
             },
             changed = view.changed() => {
                 if changed.is_err() {
                     break;
                 }
-                let Some(frame) = view.borrow_and_update().as_ref().cloned() else {
+                let frame = view.borrow_and_update();
+                let Some(frame) = frame.as_ref() else {
                     continue;
                 };
-                ServerMsg::View(Box::new((*frame).clone()))
+                serde_json::to_vec(&ServerMsgRef::View(frame.as_ref()))
             }
         };
-        let Ok(mut line) = serde_json::to_vec(&message) else {
+        let Ok(mut line) = encoded else {
             continue;
         };
         line.push(b'\n');
@@ -586,67 +629,72 @@ async fn read_control_line(
     line.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, closed_message))
 }
 
-pub async fn control_start(socket: &Path) -> io::Result<Ack> {
-    let (mut lines, mut write_half) = open_control(socket).await?;
-    send(&mut write_half, &ClientMsg::StartProxy).await?;
+async fn read_control_response<T>(
+    lines: &mut tokio::io::Lines<BufReader<OwnedReadHalf>>,
+    timeout: Duration,
+    timeout_message: &'static str,
+    closed_message: &'static str,
+    mut select: impl FnMut(ServerMsg) -> Option<T>,
+) -> io::Result<T> {
     loop {
-        let line = read_control_line(
-            &mut lines,
-            CONTROL_TIMEOUT,
-            "daemon did not answer",
-            "daemon closed the control connection",
-        )
-        .await?;
+        let line = read_control_line(lines, timeout, timeout_message, closed_message).await?;
         match serde_json::from_str::<ServerMsg>(&line) {
-            Ok(ServerMsg::Ack { ok, message }) => return Ok(Ack { ok, message }),
             Ok(ServerMsg::Incompatible { expected, got }) => {
                 return Err(incompatible_error(expected, got));
             }
-            _ => {}
+            Ok(message) => {
+                if let Some(value) = select(message) {
+                    return Ok(value);
+                }
+            }
+            Err(_) => {}
         }
     }
+}
+
+pub async fn control_start(socket: &Path) -> io::Result<Ack> {
+    let (mut lines, mut write_half) = open_control(socket).await?;
+    send(&mut write_half, &ClientMsg::StartProxy).await?;
+    read_control_response(
+        &mut lines,
+        CONTROL_TIMEOUT,
+        "daemon did not answer",
+        "daemon closed the control connection",
+        |message| match message {
+            ServerMsg::Ack { ok, message } => Some(Ack { ok, message }),
+            _ => None,
+        },
+    )
+    .await
 }
 
 pub async fn control_status(socket: &Path) -> io::Result<DaemonStatus> {
     let (mut lines, mut write_half) = open_control(socket).await?;
     send(&mut write_half, &ClientMsg::Status).await?;
-    loop {
-        let line = read_control_line(
-            &mut lines,
-            STATUS_TIMEOUT,
-            "daemon did not answer status",
-            "daemon closed the control connection",
-        )
-        .await?;
-        match serde_json::from_str::<ServerMsg>(&line) {
-            Ok(ServerMsg::Status(status)) => return Ok(*status),
-            Ok(ServerMsg::Incompatible { expected, got }) => {
-                return Err(incompatible_error(expected, got));
-            }
-            _ => {}
-        }
-    }
+    read_control_response(
+        &mut lines,
+        STATUS_TIMEOUT,
+        "daemon did not answer status",
+        "daemon closed the control connection",
+        |message| match message {
+            ServerMsg::Status(status) => Some(*status),
+            _ => None,
+        },
+    )
+    .await
 }
 
 pub async fn control_shutdown(socket: &Path) -> io::Result<()> {
     let (mut lines, mut write_half) = open_control(socket).await?;
     send(&mut write_half, &ClientMsg::Shutdown).await?;
-    loop {
-        let line = read_control_line(
-            &mut lines,
-            CONTROL_TIMEOUT,
-            "daemon did not acknowledge shutdown",
-            "daemon closed the control connection before acknowledging shutdown",
-        )
-        .await?;
-        match serde_json::from_str::<ServerMsg>(&line) {
-            Ok(ServerMsg::Ack { .. }) => break,
-            Ok(ServerMsg::Incompatible { expected, got }) => {
-                return Err(incompatible_error(expected, got));
-            }
-            _ => {}
-        }
-    }
+    read_control_response(
+        &mut lines,
+        CONTROL_TIMEOUT,
+        "daemon did not acknowledge shutdown",
+        "daemon closed the control connection before acknowledging shutdown",
+        |message| matches!(message, ServerMsg::Ack { .. }).then_some(()),
+    )
+    .await?;
     let deadline = tokio::time::Instant::now() + SHUTDOWN_WAIT;
     while tokio::time::Instant::now() < deadline {
         if !daemon_is_running(socket).await {
@@ -668,11 +716,7 @@ async fn reject_incompatible(mut write: OwnedWriteHalf, got: u32) {
         return;
     };
     line.push(b'\n');
-    for _ in 0..3 {
-        if write.write_all(&line).await.is_err() {
-            break;
-        }
-    }
+    let _ = write.write_all(&line).await;
 }
 
 async fn send(write: &mut OwnedWriteHalf, message: &ClientMsg) -> io::Result<()> {
@@ -845,6 +889,15 @@ mod tests {
         assert!(matches!(parsed, ServerMsg::Copy { text } if text == "/tmp/a"));
     }
 
+    #[test]
+    fn event_queue_pressure_defers_client_input_at_the_soft_limit() {
+        let pressure = EventQueuePressure::new();
+        pressure.update(EVENT_QUEUE_SOFT_LIMIT - 1);
+        assert!(!pressure.should_defer_input());
+        pressure.update(EVENT_QUEUE_SOFT_LIMIT);
+        assert!(pressure.should_defer_input());
+    }
+
     #[cfg(unix)]
     async fn test_listener() -> (
         tempfile::TempDir,
@@ -855,7 +908,7 @@ mod tests {
         let path = dir.path().join("control.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
-        spawn_listener(listener, tx);
+        spawn_listener(listener, tx, Arc::new(EventQueuePressure::new()));
         (dir, path, rx)
     }
 
@@ -1107,18 +1160,16 @@ mod tests {
         lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
         got: u32,
     ) {
-        for _ in 0..3 {
-            let line = read_line(lines).await;
-            match serde_json::from_str::<ServerMsg>(&line).unwrap() {
-                ServerMsg::Incompatible {
-                    expected,
-                    got: actual,
-                } => {
-                    assert_eq!(expected, PROTOCOL_VERSION);
-                    assert_eq!(actual, got);
-                }
-                _ => panic!("expected Incompatible message"),
+        let line = read_line(lines).await;
+        match serde_json::from_str::<ServerMsg>(&line).unwrap() {
+            ServerMsg::Incompatible {
+                expected,
+                got: actual,
+            } => {
+                assert_eq!(expected, PROTOCOL_VERSION);
+                assert_eq!(actual, got);
             }
+            _ => panic!("expected Incompatible message"),
         }
         assert!(
             tokio::time::timeout(Duration::from_secs(1), lines.next_line())

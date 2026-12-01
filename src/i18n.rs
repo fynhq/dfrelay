@@ -190,6 +190,8 @@ pub struct Text {
     pub(crate) msg_preferred_missing: &'static str,
     pub(crate) msg_no_enabled_subscriptions: &'static str,
     pub(crate) msg_subscriptions_refreshed: &'static str,
+    pub(crate) msg_subscriptions_partial: &'static str,
+    pub(crate) msg_subscriptions_failed: &'static str,
     pub(crate) msg_node_selected: &'static str,
     pub(crate) msg_node_delay: &'static str,
     pub(crate) msg_auto_enabled: &'static str,

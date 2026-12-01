@@ -43,9 +43,8 @@ impl App {
             selected
         };
         self.proxy_runtime
-            .proxy_node_tags
-            .iter()
-            .any(|item| item == tag)
+            .topology
+            .contains(tag)
             .then(|| tag.to_string())
     }
 
@@ -190,35 +189,21 @@ impl App {
     }
 
     pub(super) fn recovery_candidates(&self, trigger: &str) -> Vec<String> {
-        let runtime: HashSet<&str> = self
-            .proxy_runtime
-            .proxy_node_tags
-            .iter()
-            .map(String::as_str)
-            .collect();
+        let topology = &self.proxy_runtime.topology;
         let auto_mode =
             self.metrics_state.metrics.selection.selected.as_deref() == Some(tags::AUTO);
-        let auto_nodes = if auto_mode {
-            crate::selection::filter_nodes(
-                &self.metrics_state.nodes,
-                &self.config.keywords_include,
-                &self.config.keywords_exclude,
-            )
-        } else {
-            Vec::new()
-        };
-        let source: Vec<&Node> = if auto_mode {
-            auto_nodes
-                .iter()
-                .filter(|node| runtime.contains(node.tag.as_str()))
-                .collect()
-        } else {
-            self.metrics_state
-                .nodes
-                .iter()
-                .filter(|node| runtime.contains(node.tag.as_str()))
-                .collect()
-        };
+        let source: Vec<&Node> = self
+            .metrics_state
+            .nodes
+            .iter()
+            .filter(|node| {
+                if auto_mode {
+                    topology.auto_tags.contains(&node.tag)
+                } else {
+                    topology.contains(&node.tag)
+                }
+            })
+            .collect();
         let mut ordered: Vec<&Node> = source
             .into_iter()
             .filter(|node| node.tag != trigger)
@@ -511,7 +496,7 @@ impl App {
         );
         let has_new = auto_tags
             .iter()
-            .any(|tag| !self.proxy_runtime.proxy_node_tags.contains(tag));
+            .any(|tag| !self.proxy_runtime.topology.auto_tags.contains(tag));
         if !has_new {
             self.ui_state.last_error = Some(self.text().msg_health_no_nodes.to_string());
             self.logger.app(

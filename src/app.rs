@@ -182,6 +182,20 @@ fn health_outcome(result: &Result<u64, ClashError>) -> HealthOutcome {
     }
 }
 
+fn recovery_completion_allowed(
+    event_epoch: u64,
+    current_epoch: u64,
+    event_generation: u64,
+    current_generation: u64,
+    status: &ProxyStatus,
+    has_proxy: bool,
+) -> bool {
+    event_epoch == current_epoch
+        && event_generation == current_generation
+        && *status == ProxyStatus::Running
+        && has_proxy
+}
+
 fn choose_recovery_target(
     selected: Option<&str>,
     healthy: &[(String, u64)],
@@ -373,6 +387,7 @@ pub struct App {
     binary_manager: BinaryManager,
     events_tx: UnboundedSender<AppEvent>,
     events_rx: UnboundedReceiver<AppEvent>,
+    event_queue_pressure: Arc<ipc::EventQueuePressure>,
     clients: HashMap<u64, ClientHandle>,
 }
 
@@ -550,6 +565,7 @@ impl App {
             binary_manager,
             events_tx,
             events_rx,
+            event_queue_pressure: Arc::new(ipc::EventQueuePressure::new()),
             clients: HashMap::new(),
         };
         if has_enabled && !startup_cache_fresh {
@@ -573,7 +589,11 @@ impl App {
     ) -> io::Result<()> {
         self.managed = managed;
         self.service = service;
-        ipc::spawn_listener(listener, self.events_tx.clone());
+        ipc::spawn_listener(
+            listener,
+            self.events_tx.clone(),
+            self.event_queue_pressure.clone(),
+        );
         spawn_signal_handler(self.events_tx.clone());
         let _ = self.events_tx.send(AppEvent::AutoStart);
         let mut ticker = tokio::time::interval(Duration::from_millis(250));
@@ -582,6 +602,7 @@ impl App {
         let loop_result = crate::guard::CatchUnwind::new(async {
             loop {
                 let queued = self.events_rx.len();
+                self.event_queue_pressure.update(queued);
                 self.sample_event_queue(queued);
                 let mut publish = false;
                 tokio::select! {
@@ -745,12 +766,13 @@ impl App {
                         ),
                     );
                 }
-                if self
+                let failed_count = self
                     .subscription_state
                     .subscriptions
                     .iter()
-                    .any(|runtime| runtime.config.enabled && runtime.error.is_some())
-                {
+                    .filter(|runtime| runtime.config.enabled && runtime.error.is_some())
+                    .count();
+                if failed_count > 0 {
                     self.schedule_subscription_retry();
                 } else {
                     self.subscription_refresh_succeeded();
@@ -759,17 +781,39 @@ impl App {
                     self.ui_state.selected = self.max_selection_for(Page::Logs).saturating_sub(1);
                 }
                 self.finalize_subscription_change();
-                self.notify(format!(
-                    "{}: {node_count}",
-                    self.text().msg_subscriptions_refreshed
-                ));
+                let enabled_count = self
+                    .subscription_state
+                    .subscriptions
+                    .iter()
+                    .filter(|runtime| runtime.config.enabled)
+                    .count();
+                if failed_count == 0 {
+                    self.notify(format!(
+                        "{}: {node_count}",
+                        self.text().msg_subscriptions_refreshed
+                    ));
+                } else if failed_count == enabled_count {
+                    self.notify(self.text().msg_subscriptions_failed);
+                } else {
+                    self.notify(format!(
+                        "{}: {failed_count}",
+                        self.text().msg_subscriptions_partial
+                    ));
+                }
                 let unique_count = self.metrics_state.nodes.len();
                 let count_detail = if unique_count == node_count {
                     format!("subscriptions refreshed: {node_count} nodes")
                 } else {
                     format!("subscriptions refreshed: {node_count} nodes ({unique_count} unique)")
                 };
-                self.logger.app(LogLevel::Info, count_detail);
+                if failed_count == 0 {
+                    self.logger.app(LogLevel::Info, count_detail);
+                } else {
+                    self.logger.app(
+                        LogLevel::Warn,
+                        format!("{count_detail}; {failed_count} subscription source(s) failed"),
+                    );
+                }
                 if self
                     .subscription_state
                     .pending_restart_subscription
@@ -965,11 +1009,8 @@ impl App {
                         }
                         self.proxy_runtime.status = ProxyStatus::Failed;
                         self.proxy_runtime.restart_in_progress = false;
-                        self.proxy_runtime.runtime_has_auto = false;
                         self.selection_state.pending_auto_start = false;
-                        self.proxy_runtime.proxy_node_tags.clear();
-                        self.proxy_runtime.proxy_auto_tags.clear();
-                        self.proxy_runtime.proxy_node_names.clear();
+                        self.proxy_runtime.topology.clear();
                         self.proxy_runtime.stable_reset_at = None;
                         self.ui_state.last_error = Some(err);
                         let detail = self.ui_state.last_error.clone().unwrap_or_default();
@@ -986,11 +1027,8 @@ impl App {
                 self.proxy_runtime.preflight_revalidations = 0;
                 self.proxy_runtime.preflight_force = false;
                 self.proxy_runtime.status = ProxyStatus::Stopped;
-                self.proxy_runtime.runtime_has_auto = false;
                 self.selection_state.pending_auto_start = false;
-                self.proxy_runtime.proxy_node_tags.clear();
-                self.proxy_runtime.proxy_auto_tags.clear();
-                self.proxy_runtime.proxy_node_names.clear();
+                self.proxy_runtime.topology.clear();
                 self.proxy_runtime.started_at = None;
                 self.proxy_runtime.restart_attempts = 0;
                 self.proxy_runtime.restart_at = None;
@@ -1241,19 +1279,16 @@ impl App {
                 trigger,
                 generation,
             } => {
-                if epoch != self.proxy_runtime.epoch
-                    || generation
-                        != self
-                            .selection_state
-                            .selection_generation
-                            .load(Ordering::Relaxed)
-                {
-                    return;
-                }
-                if self.proxy_runtime.status != ProxyStatus::Running
-                    || self.proxy_runtime.proxy.is_none()
-                    || self.health_target().as_deref() != Some(trigger.as_str())
-                {
+                if !recovery_completion_allowed(
+                    epoch,
+                    self.proxy_runtime.epoch,
+                    generation,
+                    self.selection_state
+                        .selection_generation
+                        .load(Ordering::Relaxed),
+                    &self.proxy_runtime.status,
+                    self.proxy_runtime.proxy.is_some(),
+                ) {
                     return;
                 }
                 let (tag, name) = match &target {
@@ -1471,6 +1506,7 @@ impl App {
                 }
             }
             AppEvent::ClientDetached(id) => {
+                self.selection_state.pending_start.remove(&id);
                 if let Some(client) = self.clients.remove(&id) {
                     if client.viewer {
                         self.metrics_state
@@ -1690,9 +1726,9 @@ impl App {
             if !self.metrics_state.nodes.iter().any(|node| node.tag == tag) {
                 let name = self
                     .proxy_runtime
-                    .proxy_node_names
-                    .get(&tag)
-                    .map(|name| sanitize_owned(name.clone()))
+                    .topology
+                    .name(&tag)
+                    .map(|name| sanitize_owned(name.to_string()))
                     .filter(|name| !name.is_empty())
                     .map(|name| format!(" ({name})"))
                     .unwrap_or_default();
@@ -1841,17 +1877,15 @@ impl App {
             }
         }
         if let Some(status) = crashed {
+            self.invalidate_proxy_generations();
             self.proxy_runtime.proxy = None;
             if let Some(task) = self.proxy_runtime.metrics_task.take() {
                 task.abort();
             }
             self.proxy_runtime.status = ProxyStatus::Failed;
-            self.proxy_runtime.runtime_has_auto = false;
             self.selection_state.pending_auto_start = false;
             self.proxy_runtime.stable_reset_at = None;
-            self.proxy_runtime.proxy_node_tags.clear();
-            self.proxy_runtime.proxy_auto_tags.clear();
-            self.proxy_runtime.proxy_node_names.clear();
+            self.proxy_runtime.topology.clear();
             self.ui_state.last_error =
                 Some(format!("{}: {status}", self.text().msg_singbox_exited));
             self.proxy_runtime.started_at = None;
@@ -1957,7 +1991,7 @@ impl App {
         if let Some(node) = self.metrics_state.nodes.iter().find(|node| node.tag == tag) {
             return sanitize_display(&node.name);
         }
-        if let Some(name) = self.proxy_runtime.proxy_node_names.get(tag) {
+        if let Some(name) = self.proxy_runtime.topology.name(tag) {
             return format!(
                 "{}{}",
                 sanitize_display(name),

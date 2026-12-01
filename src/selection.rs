@@ -34,14 +34,6 @@ fn node_matches(node: &Node, include: &[String], exclude: &[String]) -> bool {
     included && !excluded
 }
 
-pub fn filter_nodes(nodes: &[Node], include: &[String], exclude: &[String]) -> Vec<Node> {
-    nodes
-        .iter()
-        .filter(|node| node_matches(node, include, exclude))
-        .cloned()
-        .collect()
-}
-
 pub fn filter_node_tags(nodes: &[Node], include: &[String], exclude: &[String]) -> Vec<String> {
     nodes
         .iter()
@@ -84,34 +76,16 @@ mod tests {
     #[test]
     fn filter_include_exclude_case_insensitive() {
         let nodes = vec![node("香港 01", "airport"), node("日本 02", "airport")];
-        let selected = filter_nodes(&nodes, &["hk".into(), "香港".into()], &[]);
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].name, "香港 01");
+        let selected = filter_node_tags(&nodes, &["hk".into(), "香港".into()], &[]);
+        assert_eq!(selected, vec![nodes[0].tag.clone()]);
 
-        let selected = filter_nodes(&nodes, &[], &["日本".into()]);
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].name, "香港 01");
+        let selected = filter_node_tags(&nodes, &[], &["日本".into()]);
+        assert_eq!(selected, vec![nodes[0].tag.clone()]);
     }
 
     #[test]
     fn empty_include_selects_all() {
         let nodes = vec![node("A", "s"), node("B", "s")];
-        assert_eq!(filter_nodes(&nodes, &[], &[]).len(), 2);
-    }
-
-    #[test]
-    fn tag_filter_matches_node_filter_without_cloning_nodes() {
-        let nodes = vec![node("香港 01", "airport"), node("日本 02", "airport")];
-        let include = vec!["香港".to_string()];
-        let excluded = Vec::new();
-        let cloned = filter_nodes(&nodes, &include, &excluded);
-        let tags = filter_node_tags(&nodes, &include, &excluded);
-        assert_eq!(
-            cloned
-                .iter()
-                .map(|node| node.tag.clone())
-                .collect::<Vec<_>>(),
-            tags
-        );
+        assert_eq!(filter_node_tags(&nodes, &[], &[]).len(), 2);
     }
 }

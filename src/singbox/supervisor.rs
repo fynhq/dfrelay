@@ -339,7 +339,7 @@ pub async fn stop(mut proxy: RunningProxy, logger: &Logger) {
         }
     }
     let waited = tokio::time::timeout(Duration::from_secs(5), proxy.child.wait()).await;
-    let mut stopped = waited.is_ok();
+    let mut stopped = matches!(waited, Ok(Ok(_)));
     if !stopped {
         if let Err(err) = proxy.child.kill().await {
             logger.app(
@@ -347,7 +347,7 @@ pub async fn stop(mut proxy: RunningProxy, logger: &Logger) {
                 format!("forced kill of sing-box failed: {err}"),
             );
         }
-        stopped = proxy.child.try_wait().is_ok_and(|status| status.is_some());
+        stopped = matches!(proxy.child.try_wait(), Ok(Some(_)));
     }
     for task in proxy.log_tasks {
         task.abort();

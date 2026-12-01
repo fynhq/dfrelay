@@ -58,6 +58,11 @@ async fn attach_client(app: &mut App, id: u64, viewer: bool) -> mpsc::UnboundedR
     rx
 }
 
+fn set_runtime_topology(app: &mut App, tags: &[&str], auto_tags: &[&str]) {
+    app.proxy_runtime.topology.tags = tags.iter().map(|tag| (*tag).to_string()).collect();
+    app.proxy_runtime.topology.auto_tags = auto_tags.iter().map(|tag| (*tag).to_string()).collect();
+}
+
 fn node(name: &str) -> Node {
     Node::new(
         name.to_string(),
@@ -388,6 +393,56 @@ async fn subscription_refresh_clears_pending_auto_restart() {
         .subscription_state
         .pending_restart_subscription
         .is_none());
+}
+
+#[tokio::test]
+async fn pending_start_acknowledges_all_live_clients_and_prunes_detached() {
+    let (mut app, _dir) = test_app().await;
+    let mut first = attach_client(&mut app, 1, false).await;
+    let mut second = attach_client(&mut app, 2, false).await;
+    app.metrics_state.nodes.clear();
+    app.subscription_state.refreshing_subscriptions = true;
+
+    app.handle_start_request(Some(1));
+    app.handle_start_request(Some(2));
+    assert_eq!(app.selection_state.pending_start.len(), 2);
+
+    app.handle_event(AppEvent::ClientDetached(1)).await;
+    assert_eq!(
+        app.selection_state
+            .pending_start
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![2]
+    );
+
+    app.ack_pending_start(true, "proxy started");
+    assert!(matches!(
+        second.try_recv(),
+        Ok(ServerMsg::Ack { ok: true, .. })
+    ));
+    assert!(first.try_recv().is_err());
+    assert!(app.selection_state.pending_start.is_empty());
+}
+
+#[tokio::test]
+async fn unexpected_exit_invalidates_old_proxy_generations() {
+    let (mut app, _dir) = test_app().await;
+    let epoch = app.proxy_runtime.epoch;
+    let generation = app
+        .selection_state
+        .selection_generation
+        .load(std::sync::atomic::Ordering::Relaxed);
+
+    assert_eq!(app.invalidate_proxy_generations(), epoch.wrapping_add(1));
+    assert_eq!(app.proxy_runtime.epoch, epoch.wrapping_add(1));
+    assert_eq!(
+        app.selection_state
+            .selection_generation
+            .load(std::sync::atomic::Ordering::Relaxed),
+        generation.wrapping_add(1)
+    );
 }
 
 #[tokio::test]
@@ -1182,7 +1237,8 @@ async fn current_node_labels_removed_and_unknown_tags() {
     let (mut app, _dir) = test_app().await;
     app.metrics_state.nodes.clear();
     app.proxy_runtime
-        .proxy_node_names
+        .topology
+        .names
         .insert("n-old".to_string(), "香港 01".to_string());
     app.metrics_state.metrics.selection.selected = Some("n-old".to_string());
     assert_eq!(
@@ -1239,7 +1295,8 @@ async fn missing_preferred_node_is_cleared() {
     let (mut app, _dir) = test_app().await;
     app.metrics_state.nodes = vec![node("香港 01")];
     app.proxy_runtime
-        .proxy_node_names
+        .topology
+        .names
         .insert("n-missing".to_string(), "旧节点".to_string());
     app.selection_state.preferred_node = Some("n-missing".to_string());
     app.selection_state.pending_selection = Some(PendingSelection::Node("n-missing".to_string()));
@@ -1298,8 +1355,7 @@ async fn subscription_apply_tracks_tag_diff_and_clears_when_unchanged() {
     let (mut app, _dir) = test_app().await;
     app.config.keywords_exclude = vec!["B".to_string()];
     app.metrics_state.nodes = vec![tagged_node("A", "n1"), tagged_node("B", "n2")];
-    app.proxy_runtime.proxy_node_tags = vec!["n1".to_string()];
-    app.proxy_runtime.proxy_auto_tags = ["n1".to_string()].into_iter().collect();
+    set_runtime_topology(&mut app, &["n1"], &["n1"]);
     app.note_subscription_apply();
     let pending = app
         .subscription_state
@@ -1319,8 +1375,7 @@ async fn auto_candidate_change_triggers_apply_even_when_tags_match() {
     let (mut app, _dir) = test_app().await;
     app.config.keywords_include = vec!["香港".to_string()];
     app.metrics_state.nodes = vec![tagged_node("香港 A", "n1"), tagged_node("日本 B", "n2")];
-    app.proxy_runtime.proxy_node_tags = vec!["n1".to_string(), "n2".to_string()];
-    app.proxy_runtime.proxy_auto_tags = ["n1".to_string(), "n2".to_string()].into_iter().collect();
+    set_runtime_topology(&mut app, &["n1", "n2"], &["n1", "n2"]);
 
     app.note_subscription_apply();
     let pending = app
@@ -1336,8 +1391,7 @@ async fn auto_candidate_change_triggers_apply_even_when_tags_match() {
 async fn unchanged_subscription_refresh_skips_the_restart() {
     let (mut app, _dir) = test_app().await;
     app.metrics_state.nodes = vec![tagged_node("A", "n1")];
-    app.proxy_runtime.proxy_node_tags = vec!["n1".to_string()];
-    app.proxy_runtime.proxy_auto_tags = ["n1".to_string()].into_iter().collect();
+    set_runtime_topology(&mut app, &["n1"], &["n1"]);
     app.subscription_state.pending_restart_subscription = Some("s-1".to_string());
     app.restart_after_pending_subscription();
     assert!(app
@@ -1351,8 +1405,7 @@ async fn unchanged_subscription_refresh_skips_the_restart() {
 async fn reconcile_clears_the_pending_apply_after_a_matching_start() {
     let (mut app, _dir) = test_app().await;
     app.metrics_state.nodes = vec![tagged_node("A", "n1")];
-    app.proxy_runtime.proxy_node_tags = vec!["n1".to_string()];
-    app.proxy_runtime.proxy_auto_tags = ["n1".to_string()].into_iter().collect();
+    set_runtime_topology(&mut app, &["n1"], &["n1"]);
     app.subscription_state.pending_refresh_apply = Some(PendingRefreshApply {
         diff: SubscriptionDiff {
             added: 1,
@@ -1370,8 +1423,7 @@ async fn reconcile_clears_the_pending_apply_after_a_matching_start() {
 async fn pending_apply_is_dropped_when_the_proxy_is_not_running() {
     let (mut app, _dir) = test_app().await;
     app.metrics_state.nodes = vec![tagged_node("A", "n1")];
-    app.proxy_runtime.proxy_node_tags = vec!["n1".to_string(), "n2".to_string()];
-    app.proxy_runtime.proxy_auto_tags = ["n1".to_string()].into_iter().collect();
+    set_runtime_topology(&mut app, &["n1", "n2"], &["n1"]);
     app.note_subscription_apply();
     assert!(app.subscription_state.pending_refresh_apply.is_some());
     app.maybe_apply_subscription_changes();
@@ -1921,7 +1973,7 @@ async fn health_probe_failures_are_counted_per_selected_node() {
     let (mut app, _dir) = test_app().await;
     app.proxy_runtime.status = ProxyStatus::Running;
     app.metrics_state.nodes = vec![tagged_node("A", "n1"), tagged_node("B", "n2")];
-    app.proxy_runtime.proxy_node_tags = vec!["n1".to_string(), "n2".to_string()];
+    set_runtime_topology(&mut app, &["n1", "n2"], &[]);
     app.metrics_state.metrics.selection.selected = Some("n1".to_string());
 
     let generation = app.health.generation;
@@ -2326,7 +2378,7 @@ async fn stale_health_probe_events_are_ignored() {
     let (mut app, _dir) = test_app().await;
     app.proxy_runtime.status = ProxyStatus::Running;
     app.metrics_state.nodes = vec![tagged_node("A", "n1")];
-    app.proxy_runtime.proxy_node_tags = vec!["n1".to_string()];
+    set_runtime_topology(&mut app, &["n1"], &[]);
     app.metrics_state.metrics.selection.selected = Some("n1".to_string());
     let generation = app.health.generation;
     app.invalidate_health_tasks();
@@ -2341,6 +2393,22 @@ async fn stale_health_probe_events_are_ignored() {
 }
 
 #[tokio::test]
+async fn recovery_refresh_compares_candidates_with_the_live_auto_set() {
+    let (mut app, _dir) = test_app().await;
+    app.proxy_runtime.status = ProxyStatus::Running;
+    app.config.keywords_include = vec!["香港".to_string()];
+    app.metrics_state.nodes = vec![tagged_node("香港 A", "n1")];
+    set_runtime_topology(&mut app, &["n1"], &[]);
+
+    app.finish_recovery_refresh();
+
+    assert_eq!(
+        app.ui_state.message.as_deref(),
+        Some(app.text().msg_health_new_nodes)
+    );
+}
+
+#[tokio::test]
 async fn recovery_candidates_respect_auto_filter_and_latency_order() {
     let (mut app, _dir) = test_app().await;
     app.proxy_runtime.status = ProxyStatus::Running;
@@ -2349,7 +2417,7 @@ async fn recovery_candidates_respect_auto_filter_and_latency_order() {
         tagged_node("日本 B", "n2"),
         tagged_node("香港 C", "n3"),
     ];
-    app.proxy_runtime.proxy_node_tags = vec!["n1".to_string(), "n2".to_string(), "n3".to_string()];
+    set_runtime_topology(&mut app, &["n1", "n2", "n3"], &["n1", "n3"]);
     app.config.keywords_include = vec!["香港".to_string()];
     app.metrics_state.node_delays.insert("n2".to_string(), 10);
     app.metrics_state.node_delays.insert("n3".to_string(), 20);
@@ -2414,7 +2482,7 @@ async fn healthy_probe_clears_no_node_error_and_backoff() {
     let (mut app, _dir) = test_app().await;
     app.proxy_runtime.status = ProxyStatus::Running;
     app.metrics_state.nodes = vec![tagged_node("A", "n1")];
-    app.proxy_runtime.proxy_node_tags = vec!["n1".to_string()];
+    set_runtime_topology(&mut app, &["n1"], &["n1"]);
     app.metrics_state.metrics.selection.selected = Some("n1".to_string());
     app.health.no_node_level = 2;
     app.health.pause_until = Some(Instant::now() - Duration::from_secs(1));
@@ -2516,7 +2584,7 @@ async fn stale_healthy_probe_does_not_clear_current_health_state() {
     let (mut app, _dir) = test_app().await;
     app.proxy_runtime.status = ProxyStatus::Running;
     app.metrics_state.nodes = vec![tagged_node("A", "n1"), tagged_node("B", "n2")];
-    app.proxy_runtime.proxy_node_tags = vec!["n1".to_string(), "n2".to_string()];
+    set_runtime_topology(&mut app, &["n1", "n2"], &[]);
     app.metrics_state.metrics.selection.selected = Some("n1".to_string());
     app.health.failures = 3;
     app.health.failure_tag = Some("n1".to_string());
@@ -2642,6 +2710,142 @@ async fn fresh_subscription_cache_skips_startup_refresh() {
         .to_string();
     let (app, _dir) = app_with_cached_subscription(Some(old)).await;
     assert!(app.subscription_state.refreshing_subscriptions);
+}
+
+#[tokio::test]
+async fn retry_deadline_overrides_the_periodic_refresh_interval() {
+    let (mut app, _dir) = test_app().await;
+    app.config.subscriptions.push(SubscriptionConfig {
+        id: "s-1".to_string(),
+        name: "test".to_string(),
+        url: "https://example.com/sub".to_string(),
+        enabled: true,
+    });
+    app.subscription_state.last_subscription_refresh = Some(Instant::now());
+
+    app.subscription_state.subscription_refresh_retry_at =
+        Some(Instant::now() + Duration::from_secs(60));
+    assert!(!app.subscription_refresh_due());
+
+    app.subscription_state.subscription_refresh_retry_at =
+        Some(Instant::now() - Duration::from_secs(1));
+    assert!(app.subscription_refresh_due());
+}
+
+#[tokio::test]
+async fn partial_subscription_refresh_does_not_report_full_success() {
+    let (mut app, _dir) = test_app().await;
+    let healthy = SubscriptionConfig {
+        id: "s-1".to_string(),
+        name: "healthy".to_string(),
+        url: "https://example.com/a".to_string(),
+        enabled: true,
+    };
+    let failed = SubscriptionConfig {
+        id: "s-2".to_string(),
+        name: "failed".to_string(),
+        url: "https://example.com/b".to_string(),
+        enabled: true,
+    };
+    app.config.subscriptions = vec![healthy.clone(), failed.clone()];
+    let seq = app.next_subscription_seq();
+    for config in &app.config.subscriptions {
+        app.subscription_state
+            .subscription_refresh_seq
+            .insert(config.id.clone(), seq);
+    }
+    let mut failed_runtime = empty_runtime(failed);
+    failed_runtime.error = Some("timeout".to_string());
+
+    app.handle_event(AppEvent::Subscriptions {
+        seq,
+        runtimes: vec![empty_runtime(healthy), failed_runtime],
+    })
+    .await;
+
+    assert!(app
+        .ui_state
+        .message
+        .as_deref()
+        .is_some_and(|message| message.contains(app.text().msg_subscriptions_partial)));
+    assert!(app
+        .logger
+        .recent(20)
+        .iter()
+        .any(|line| line.message.contains("1 subscription source(s) failed")));
+}
+
+#[tokio::test]
+async fn all_failed_subscription_refresh_reports_failure() {
+    let (mut app, _dir) = test_app().await;
+    let config = SubscriptionConfig {
+        id: "s-1".to_string(),
+        name: "failed".to_string(),
+        url: "https://example.com/sub".to_string(),
+        enabled: true,
+    };
+    app.config.subscriptions = vec![config.clone()];
+    let seq = app.next_subscription_seq();
+    app.subscription_state
+        .subscription_refresh_seq
+        .insert(config.id.clone(), seq);
+    let mut runtime = empty_runtime(config);
+    runtime.error = Some("timeout".to_string());
+
+    app.handle_event(AppEvent::Subscriptions {
+        seq,
+        runtimes: vec![runtime],
+    })
+    .await;
+
+    assert_eq!(
+        app.ui_state.message.as_deref(),
+        Some(app.text().msg_subscriptions_failed)
+    );
+}
+
+#[tokio::test]
+async fn recovery_completion_does_not_depend_on_the_old_trigger_after_put() {
+    assert!(recovery_completion_allowed(
+        3,
+        3,
+        7,
+        7,
+        &ProxyStatus::Running,
+        true,
+    ));
+    assert!(!recovery_completion_allowed(
+        2,
+        3,
+        7,
+        7,
+        &ProxyStatus::Running,
+        true,
+    ));
+    assert!(!recovery_completion_allowed(
+        3,
+        3,
+        6,
+        7,
+        &ProxyStatus::Running,
+        true,
+    ));
+    assert!(!recovery_completion_allowed(
+        3,
+        3,
+        7,
+        7,
+        &ProxyStatus::Failed,
+        true,
+    ));
+    assert!(!recovery_completion_allowed(
+        3,
+        3,
+        7,
+        7,
+        &ProxyStatus::Running,
+        false,
+    ));
 }
 
 #[tokio::test]

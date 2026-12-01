@@ -68,8 +68,8 @@ impl App {
         self.selection_state
             .selection_generation
             .fetch_add(1, Ordering::Relaxed);
-        if !self.proxy_runtime.proxy_node_tags.is_empty()
-            && !self.proxy_runtime.proxy_node_tags.contains(&node.tag)
+        if !self.proxy_runtime.topology.is_empty()
+            && !self.proxy_runtime.topology.contains(&node.tag)
         {
             self.selection_state.preferred_node = Some(node.tag.clone());
             self.selection_state.pending_selection = None;
@@ -102,7 +102,7 @@ impl App {
                     let _ = self.events_tx.send(AppEvent::Error(message));
                     return;
                 };
-                if target == tags::AUTO && !self.proxy_runtime.runtime_has_auto {
+                if target == tags::AUTO && !self.proxy_runtime.topology.has_auto_group() {
                     target = self
                         .auto_candidate_tags()
                         .first()
@@ -169,7 +169,7 @@ impl App {
             self.ui_state.last_error = Some(self.text().no_matching_nodes.to_string());
             return;
         };
-        if target == tags::AUTO && !self.proxy_runtime.runtime_has_auto {
+        if target == tags::AUTO && !self.proxy_runtime.topology.has_auto_group() {
             self.selection_state.preferred_node = None;
             self.selection_state.pending_selection = Some(PendingSelection::Auto);
             if self.auto_restart_after_change() {

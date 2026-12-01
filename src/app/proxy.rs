@@ -8,6 +8,48 @@ pub(crate) struct StartPlan {
     pub(crate) binary_identity: Option<String>,
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct RuntimeTopology {
+    pub(crate) tags: HashSet<String>,
+    pub(crate) auto_tags: HashSet<String>,
+    pub(crate) names: HashMap<String, String>,
+}
+
+impl RuntimeTopology {
+    fn from_plan(nodes: &[Node], auto_tags: HashSet<String>) -> Self {
+        Self {
+            tags: nodes.iter().map(|node| node.tag.clone()).collect(),
+            auto_tags,
+            names: nodes
+                .iter()
+                .map(|node| (node.tag.clone(), node.name.clone()))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn contains(&self, tag: &str) -> bool {
+        self.tags.contains(tag)
+    }
+
+    pub(crate) fn name(&self, tag: &str) -> Option<&str> {
+        self.names.get(tag).map(String::as_str)
+    }
+
+    pub(crate) fn has_auto_group(&self) -> bool {
+        self.auto_tags.len() >= 2
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.tags.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.tags.clear();
+        self.auto_tags.clear();
+        self.names.clear();
+    }
+}
+
 pub(crate) struct ProxyRuntime {
     pub(crate) status: ProxyStatus,
     pub(crate) proxy: Option<RunningProxy>,
@@ -23,10 +65,7 @@ pub(crate) struct ProxyRuntime {
     pub(crate) restart_attempts: u32,
     pub(crate) restart_at: Option<Instant>,
     pub(crate) stable_reset_at: Option<Instant>,
-    pub(crate) runtime_has_auto: bool,
-    pub(crate) proxy_node_tags: Vec<String>,
-    pub(crate) proxy_auto_tags: HashSet<String>,
-    pub(crate) proxy_node_names: HashMap<String, String>,
+    pub(crate) topology: RuntimeTopology,
     pub(crate) last_running_plan: Option<StartPlan>,
     pub(crate) pending_restart_plan: Option<StartPlan>,
     pub(crate) restart_fallback_plan: Option<StartPlan>,
@@ -50,10 +89,7 @@ impl Default for ProxyRuntime {
             restart_attempts: 0,
             restart_at: None,
             stable_reset_at: None,
-            runtime_has_auto: false,
-            proxy_node_tags: Vec::new(),
-            proxy_auto_tags: HashSet::new(),
-            proxy_node_names: HashMap::new(),
+            topology: RuntimeTopology::default(),
             last_running_plan: None,
             pending_restart_plan: None,
             restart_fallback_plan: None,
@@ -260,21 +296,14 @@ impl App {
             self.ui_state.last_error = Some(self.text().no_matching_nodes.to_string());
             return Err(self.text().no_matching_nodes.to_string());
         }
-        self.proxy_runtime.runtime_has_auto = filtered.len() >= 2;
-        self.proxy_runtime.proxy_auto_tags = filtered.into_iter().collect();
         let mut preferred = plan.preferred.clone();
         if let Some(tag) = preferred.as_deref() {
             if !plan.nodes.iter().any(|node| node.tag == tag) {
                 preferred = None;
             }
         }
-        self.proxy_runtime.proxy_node_tags =
-            plan.nodes.iter().map(|node| node.tag.clone()).collect();
-        self.proxy_runtime.proxy_node_names = plan
-            .nodes
-            .iter()
-            .map(|node| (node.tag.clone(), node.name.clone()))
-            .collect();
+        self.proxy_runtime.topology =
+            RuntimeTopology::from_plan(&plan.nodes, filtered.into_iter().collect());
         self.proxy_runtime.status = ProxyStatus::Starting;
         self.proxy_runtime.epoch = self.proxy_runtime.epoch.wrapping_add(1);
         let epoch = self.proxy_runtime.epoch;
@@ -327,6 +356,14 @@ impl App {
         );
     }
 
+    pub(super) fn invalidate_proxy_generations(&mut self) -> u64 {
+        self.selection_state
+            .selection_generation
+            .fetch_add(1, Ordering::Relaxed);
+        self.proxy_runtime.epoch = self.proxy_runtime.epoch.wrapping_add(1);
+        self.proxy_runtime.epoch
+    }
+
     pub(super) fn stop_proxy(&mut self) {
         if let Some(task) = self.proxy_runtime.metrics_task.take() {
             task.abort();
@@ -335,13 +372,9 @@ impl App {
         self.proxy_runtime.restart_attempts = 0;
         self.proxy_runtime.stable_reset_at = None;
         self.reset_metrics();
-        self.selection_state
-            .selection_generation
-            .fetch_add(1, Ordering::Relaxed);
-        self.proxy_runtime.epoch = self.proxy_runtime.epoch.wrapping_add(1);
+        let epoch = self.invalidate_proxy_generations();
         self.proxy_runtime.preflight_revalidations = 0;
         self.proxy_runtime.preflight_force = false;
-        let epoch = self.proxy_runtime.epoch;
         if let Some(proxy) = self.proxy_runtime.proxy.take() {
             self.proxy_runtime.status = ProxyStatus::Stopping;
             let logger = self.logger.clone();

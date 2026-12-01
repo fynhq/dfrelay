@@ -2,8 +2,9 @@ use super::*;
 
 impl App {
     pub(super) fn ack_pending_start(&mut self, ok: bool, message: impl Into<String>) {
-        if let Some(client_id) = self.selection_state.pending_start.take() {
-            self.ack(client_id, ok, message);
+        let message = message.into();
+        for client_id in std::mem::take(&mut self.selection_state.pending_start) {
+            self.ack(client_id, ok, message.clone());
         }
     }
 
@@ -35,7 +36,7 @@ impl App {
         }
         if self.metrics_state.nodes.is_empty() {
             if let Some(client_id) = client_id {
-                self.selection_state.pending_start = Some(client_id);
+                self.selection_state.pending_start.insert(client_id);
             } else {
                 self.selection_state.pending_auto_start = true;
             }
@@ -59,7 +60,7 @@ impl App {
             Ok(()) => {
                 self.selection_state.pending_auto_start = false;
                 if let Some(client_id) = client_id {
-                    self.selection_state.pending_start = Some(client_id);
+                    self.selection_state.pending_start.insert(client_id);
                 } else {
                     self.logger
                         .app(LogLevel::Info, "auto-start: starting proxy");
@@ -78,7 +79,7 @@ impl App {
     }
 
     pub(super) fn retry_pending_start(&mut self) {
-        let has_client = self.selection_state.pending_start.is_some();
+        let has_client = !self.selection_state.pending_start.is_empty();
         let has_auto = self.selection_state.pending_auto_start;
         if !has_client && !has_auto {
             return;
