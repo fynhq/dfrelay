@@ -317,10 +317,7 @@ impl SettingsItem {
     }
 
     pub fn read_only(self) -> bool {
-        matches!(
-            self,
-            Self::Port | Self::DnsServers | Self::TestUrl | Self::ConfigPath | Self::LogFile
-        )
+        self.action() == SettingsAction::CopyValue
     }
 }
 
