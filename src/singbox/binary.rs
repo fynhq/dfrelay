@@ -74,9 +74,12 @@ pub enum BinaryError {
     Io(#[from] std::io::Error),
 }
 
-#[derive(Debug)]
-struct InstallOutcome {
-    previous_archive_error: Option<String>,
+struct VerifiedAsset(Vec<u8>);
+
+impl AsRef<[u8]> for VerifiedAsset {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 #[derive(Clone)]
@@ -260,7 +263,7 @@ impl BinaryManager {
         }
         let (temp, actual_version) = self.prepare_temp_binary(path, &bytes).await?;
         let verified = checksum.is_some();
-        self.install_temp_binary(
+        let metadata = self.install_temp_binary(
             &temp,
             &actual_version,
             path,
@@ -279,15 +282,7 @@ impl BinaryManager {
                 }
             ),
         );
-        Ok(BinaryMetadata {
-            version: actual_version,
-            source: path.display().to_string(),
-            sha256: checksum,
-            installed_at: ZonedDateTime::now()
-                .strftime("%Y-%m-%d %H:%M:%S")
-                .to_string(),
-            verified,
-        })
+        Ok(metadata)
     }
 
     pub async fn rollback(&self, logger: &Logger) -> Result<BinaryMetadata, BinaryError> {
@@ -349,22 +344,14 @@ impl BinaryManager {
 
     async fn install_archive(
         &self,
-        bytes: &[u8],
+        bytes: &VerifiedAsset,
         asset: &ReleaseAsset,
         digest: &str,
         verified: bool,
         logger: &Logger,
     ) -> Result<BinaryMetadata, BinaryError> {
-        let actual = sha256_hex(bytes);
-        let expected = digest.trim_start_matches("sha256:");
-        if !actual.eq_ignore_ascii_case(expected) {
-            return Err(BinaryError::DigestMismatch {
-                expected: expected.to_string(),
-                actual,
-            });
-        }
         let (temp, version) = self
-            .prepare_temp_binary(Path::new(&asset.name), bytes)
+            .prepare_temp_binary(Path::new(&asset.name), bytes.as_ref())
             .await?;
         if version != asset.version {
             let _ = fs::remove_file(&temp);
@@ -380,16 +367,7 @@ impl BinaryManager {
             Some(digest),
             verified,
             logger,
-        )?;
-        Ok(BinaryMetadata {
-            version,
-            source: asset.url.clone(),
-            sha256: Some(digest.to_string()),
-            installed_at: ZonedDateTime::now()
-                .strftime("%Y-%m-%d %H:%M:%S")
-                .to_string(),
-            verified,
-        })
+        )
     }
 
     async fn prepare_temp_binary(
@@ -463,7 +441,7 @@ impl BinaryManager {
         sha256: Option<&str>,
         verified: bool,
         logger: &Logger,
-    ) -> Result<InstallOutcome, BinaryError> {
+    ) -> Result<BinaryMetadata, BinaryError> {
         let target = self.paths.binary();
         let previous = self.paths.previous_binary();
         // RELIABILITY: recover a leftover swap after a crash; exec may report ETXTBSY until forked write handles close.
@@ -509,11 +487,15 @@ impl BinaryManager {
         } else {
             None
         };
-        let outcome = InstallOutcome {
-            previous_archive_error,
-        };
-        self.log_install_outcome(&outcome, version, logger);
-        Ok(outcome)
+        if let Some(err) = previous_archive_error.as_deref() {
+            logger.app(
+                LogLevel::Warn,
+                format!(
+                    "sing-box {version} installed, but the previous version was not archived: {err}"
+                ),
+            );
+        }
+        Ok(metadata)
     }
 
     // RELIABILITY: the new current binary stays installed even when archiving the previous
@@ -549,17 +531,6 @@ impl BinaryManager {
             return Some(message);
         }
         None
-    }
-
-    fn log_install_outcome(&self, outcome: &InstallOutcome, version: &str, logger: &Logger) {
-        if let Some(err) = outcome.previous_archive_error.as_deref() {
-            logger.app(
-                LogLevel::Warn,
-                format!(
-                    "sing-box {version} installed, but the previous version was not archived: {err}"
-                ),
-            );
-        }
     }
 
     fn recover_interrupted_install(&self, target: &Path, previous: &Path) {
@@ -1006,11 +977,11 @@ pub fn mirror_url(prefix: &str, github_url: &str) -> String {
     format!("{}/{}", prefix.trim_end_matches('/'), github_url)
 }
 
-pub(crate) async fn download_and_verify(
+async fn download_and_verify(
     client: &Client,
     url: &str,
     expected_digest: &str,
-) -> Result<Vec<u8>, BinaryError> {
+) -> Result<VerifiedAsset, BinaryError> {
     let mut response = client
         .get(url)
         .send()
@@ -1047,7 +1018,7 @@ pub(crate) async fn download_and_verify(
             actual,
         });
     }
-    Ok(bytes)
+    Ok(VerifiedAsset(bytes))
 }
 
 fn extract_binary_bytes(path: &Path, bytes: &[u8]) -> Result<Vec<u8>, BinaryError> {
