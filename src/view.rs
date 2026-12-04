@@ -115,6 +115,8 @@ pub struct View {
     pub auto_tags: HashSet<String>,
     pub subscriptions: Vec<SubscriptionView>,
     #[serde(default)]
+    pub subscription_count: usize,
+    #[serde(default)]
     pub subscription_apply_pending: Option<SubscriptionApplyView>,
     pub selected: usize,
     pub preferred_node: Option<String>,

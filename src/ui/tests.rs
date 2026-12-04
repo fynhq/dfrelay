@@ -1482,7 +1482,7 @@ async fn settings_lan_warning_is_compact_in_the_footer() {
 #[tokio::test]
 async fn restart_progress_replaces_footer_hints() {
     let (mut app, _dir) = test_app(Lang::Zh).await;
-    app.proxy_runtime.restart_in_progress = true;
+    app.set_restart_in_progress_for_test(true);
     let content = rendered(&app, 30);
     let last_line: String = content.chars().skip(100 * 29).collect();
     let compact: String = last_line.chars().filter(|c| !c.is_whitespace()).collect();
@@ -2531,9 +2531,9 @@ async fn animation_runs_only_while_motion_is_visible() {
     assert!(needs_animation(&app.view()));
     app.ui_state.page = Page::Dashboard;
 
-    app.proxy_runtime.restart_in_progress = true;
+    app.set_restart_in_progress_for_test(true);
     assert!(needs_animation(&app.view()));
-    app.proxy_runtime.restart_in_progress = false;
+    app.set_restart_in_progress_for_test(false);
 
     app.proxy_runtime.status = ProxyStatus::Starting;
     assert!(needs_animation(&app.view()));
@@ -2607,7 +2607,7 @@ fn footer_text(view: &View, tick: u64) -> String {
 #[tokio::test]
 async fn restart_footer_spinner_advances_with_the_tick() {
     let (mut app, _dir) = test_app(Lang::En).await;
-    app.proxy_runtime.restart_in_progress = true;
+    app.set_restart_in_progress_for_test(true);
     let view = app.view();
     let first = footer_text(&view, 0);
     let second = footer_text(&view, 1);

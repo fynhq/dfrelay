@@ -226,8 +226,7 @@ impl App {
             return;
         }
         if self.subscription_state.refreshing_subscriptions
-            || self.proxy_runtime.restart_in_progress
-            || self.proxy_runtime.preflight_in_flight
+            || self.proxy_runtime.restart_phase.in_progress()
             || self.health.recovery_in_flight
             || self
                 .subscription_state
@@ -285,8 +284,7 @@ impl App {
             }
             return;
         }
-        let temporarily_busy = self.proxy_runtime.restart_in_progress
-            || self.proxy_runtime.preflight_in_flight
+        let temporarily_busy = self.proxy_runtime.restart_phase.in_progress()
             || self.setup_busy()
             || self
                 .subscription_state

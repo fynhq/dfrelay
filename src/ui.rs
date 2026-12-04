@@ -329,9 +329,7 @@ fn dashboard_lines(view: &View, width: usize) -> Vec<Line<'static>> {
         text.subscription_summary,
         format!(
             "{} / {} {}",
-            view.subscriptions.len(),
-            view.node_count,
-            text.nodes_title
+            view.subscription_count, view.node_count, text.nodes_title
         ),
         width,
     );

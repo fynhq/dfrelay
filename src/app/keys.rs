@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 impl App {
     pub(super) fn handle_paste(&mut self, text: String) {
-        if self.proxy_runtime.restart_in_progress
+        if self.proxy_runtime.restart_phase.in_progress()
             || self.binary_state.setup.pending_install.is_some()
             || self.ui_state.confirm != ConfirmAction::None
         {
@@ -52,7 +52,7 @@ impl App {
             self.detach_clients();
             return;
         }
-        if self.proxy_runtime.restart_in_progress {
+        if self.proxy_runtime.restart_phase.in_progress() {
             if key.code == KeyCode::Char('q') {
                 self.detach_clients();
             }

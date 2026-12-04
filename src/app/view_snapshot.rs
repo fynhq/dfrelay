@@ -18,6 +18,7 @@ impl App {
         let show_nodes = self.ui_state.page == Page::Nodes;
         let show_delays = matches!(self.ui_state.page, Page::Dashboard | Page::Nodes);
         let show_ips = self.ui_state.page == Page::Dashboard;
+        let show_subscriptions = self.ui_state.page == Page::Subscriptions;
         let filtered = if show_nodes {
             self.auto_candidate_tags()
         } else {
@@ -81,21 +82,25 @@ impl App {
             },
             node_count: self.metrics_state.nodes.len(),
             auto_tags: filtered.iter().cloned().collect(),
-            subscriptions: self
-                .subscription_state
-                .subscriptions
-                .iter()
-                .map(|runtime| crate::view::SubscriptionView {
-                    name: sanitize_owned(runtime.config.name.clone()),
-                    url: sanitize_owned(crate::subscription::redact_url(&runtime.config.url)),
-                    enabled: runtime.config.enabled,
-                    node_count: runtime.nodes.len(),
-                    unsupported_count: runtime.unsupported_count,
-                    last_updated: runtime.last_updated.clone(),
-                    error: runtime.error.clone().map(sanitize_owned),
-                    stale: runtime.stale,
-                })
-                .collect(),
+            subscriptions: if show_subscriptions {
+                self.subscription_state
+                    .subscriptions
+                    .iter()
+                    .map(|runtime| crate::view::SubscriptionView {
+                        name: sanitize_owned(runtime.config.name.clone()),
+                        url: sanitize_owned(crate::subscription::redact_url(&runtime.config.url)),
+                        enabled: runtime.config.enabled,
+                        node_count: runtime.nodes.len(),
+                        unsupported_count: runtime.unsupported_count,
+                        last_updated: runtime.last_updated.clone(),
+                        error: runtime.error.clone().map(sanitize_owned),
+                        stale: runtime.stale,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            subscription_count: self.subscription_state.subscriptions.len(),
             subscription_apply_pending: self.subscription_state.pending_refresh_apply.as_ref().map(
                 |pending| crate::view::SubscriptionApplyView {
                     added: pending.diff.added,
@@ -143,7 +148,14 @@ impl App {
                 .clone()
                 .map(sanitize_owned),
             setup: {
-                let mut setup = self.binary_state.setup.clone();
+                let mut setup = if matches!(self.ui_state.overlay, Some(Overlay::Setup { .. })) {
+                    self.binary_state.setup.clone()
+                } else {
+                    SetupState {
+                        pending_install: self.binary_state.setup.pending_install.clone(),
+                        ..SetupState::default()
+                    }
+                };
                 setup.message = setup.message.map(sanitize_owned);
                 for candidate in &mut setup.candidates {
                     candidate.label = sanitize_owned(std::mem::take(&mut candidate.label));
@@ -169,7 +181,7 @@ impl App {
             toast,
             restart_confirm: self.ui_state.confirm == ConfirmAction::Restart,
             rollback_confirm: self.ui_state.confirm == ConfirmAction::Rollback,
-            restart_in_progress: self.proxy_runtime.restart_in_progress,
+            restart_in_progress: self.proxy_runtime.restart_phase.in_progress(),
             quitting: self.should_quit,
             help_scroll: self.ui_state.help_scroll,
             binary_path: self.paths.binary().display().to_string(),

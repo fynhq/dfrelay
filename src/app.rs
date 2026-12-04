@@ -50,7 +50,7 @@ mod view_snapshot;
 use binary_state::BinaryState;
 use health::HealthState;
 use metrics_state::MetricsState;
-use proxy::{ProxyRuntime, StartPlan};
+use proxy::{ProxyRuntime, RestartPhase, StartPlan};
 use quality::QualityBook;
 use selection_state::{PendingSelection, SelectionState};
 use subscriptions::SubscriptionState;
@@ -278,6 +278,7 @@ pub enum AppEvent {
         message: String,
     },
     PreflightDone {
+        id: u64,
         plan: Box<StartPlan>,
         result: Result<(), String>,
     },
@@ -710,6 +711,7 @@ impl App {
                 let _ = task.await;
             }
         }
+        self.logger.flush();
         let _ = std::fs::remove_file(&socket_path);
         daemon_exit_result(panic_message.as_deref())
     }
@@ -726,8 +728,8 @@ impl App {
             AppEvent::BackgroundPanic { task, message } => {
                 self.on_background_panic(task, message);
             }
-            AppEvent::PreflightDone { plan, result } => {
-                self.finish_restart_after_preflight(*plan, result);
+            AppEvent::PreflightDone { id, plan, result } => {
+                self.finish_restart_after_preflight(id, *plan, result);
             }
             AppEvent::Subscriptions { seq, runtimes } => {
                 self.subscription_state.refreshing_subscriptions = false;
@@ -949,22 +951,19 @@ impl App {
                     return;
                 }
                 self.proxy_runtime.start_task = None;
-                self.proxy_runtime.preflight_revalidations = 0;
-                self.proxy_runtime.preflight_force = false;
                 match result {
                     Ok(proxy) => {
                         let clash = proxy.clash.clone();
                         let ipv6 = proxy.ipv6;
                         self.proxy_runtime.proxy = Some(proxy);
                         self.proxy_runtime.status = ProxyStatus::Running;
-                        self.proxy_runtime.restart_in_progress = false;
+                        self.proxy_runtime.restart_phase = RestartPhase::Idle;
                         self.selection_state.pending_auto_start = false;
                         self.proxy_runtime.started_at = Some(Instant::now());
                         self.proxy_runtime.restart_at = None;
                         self.proxy_runtime.stable_reset_at =
                             Some(Instant::now() + Duration::from_secs(60));
                         self.proxy_runtime.last_running_plan = Some(*plan);
-                        self.proxy_runtime.pending_restart_plan = None;
                         self.proxy_runtime.restart_fallback_plan = None;
                         self.metrics_state.last_totals = None;
                         self.metrics_state.up_speed = 0.0;
@@ -1004,7 +1003,7 @@ impl App {
                             fallback.filter(|fallback| fallback != plan.as_ref())
                         {
                             self.proxy_runtime.status = ProxyStatus::Failed;
-                            self.proxy_runtime.restart_in_progress = true;
+                            self.proxy_runtime.restart_phase = RestartPhase::Starting;
                             self.logger.app(
                                 LogLevel::Warn,
                                 "new configuration failed to start; restoring the previous runtime plan",
@@ -1022,7 +1021,7 @@ impl App {
                             }
                         }
                         self.proxy_runtime.status = ProxyStatus::Failed;
-                        self.proxy_runtime.restart_in_progress = false;
+                        self.proxy_runtime.restart_phase = RestartPhase::Idle;
                         self.selection_state.pending_auto_start = false;
                         self.proxy_runtime.topology.clear();
                         self.proxy_runtime.stable_reset_at = None;
@@ -1038,8 +1037,6 @@ impl App {
                     return;
                 }
                 self.proxy_runtime.stop_task = None;
-                self.proxy_runtime.preflight_revalidations = 0;
-                self.proxy_runtime.preflight_force = false;
                 self.proxy_runtime.status = ProxyStatus::Stopped;
                 self.selection_state.pending_auto_start = false;
                 self.proxy_runtime.topology.clear();
@@ -1051,13 +1048,13 @@ impl App {
                     self.ui_state.confirm = ConfirmAction::None;
                 }
                 self.reset_metrics();
-                let restart_plan = if self.proxy_runtime.restart_after_stop {
-                    self.proxy_runtime.pending_restart_plan.take()
-                } else {
-                    self.proxy_runtime.pending_restart_plan = None;
-                    None
+                let restart_plan = match std::mem::take(&mut self.proxy_runtime.restart_phase) {
+                    RestartPhase::Stopping { plan } => Some(*plan),
+                    _ => None,
                 };
-                self.proxy_runtime.restart_after_stop = false;
+                if restart_plan.is_some() {
+                    self.proxy_runtime.restart_phase = RestartPhase::Starting;
+                }
                 if let Some(plan) = restart_plan {
                     let fallback = self
                         .proxy_runtime
@@ -1074,12 +1071,10 @@ impl App {
                                 return;
                             }
                         }
-                        self.proxy_runtime.restart_in_progress = false;
+                        self.proxy_runtime.restart_phase = RestartPhase::Idle;
                         self.ui_state.last_error = Some(err);
                         self.schedule_restart();
                     }
-                } else {
-                    self.proxy_runtime.restart_in_progress = false;
                 }
             }
             AppEvent::Connections { epoch, snapshot } => {
@@ -1659,7 +1654,7 @@ impl App {
             }
             BackgroundTask::ProxyStart => {
                 self.proxy_runtime.start_task = None;
-                self.proxy_runtime.restart_in_progress = false;
+                self.proxy_runtime.restart_phase = RestartPhase::Idle;
                 self.proxy_runtime.status = ProxyStatus::Failed;
                 self.selection_state.pending_auto_start = false;
                 self.ack_pending_start(false, "proxy start task failed");
@@ -1667,10 +1662,8 @@ impl App {
             }
             BackgroundTask::ProxyStop => {
                 self.proxy_runtime.stop_task = None;
-                self.proxy_runtime.restart_in_progress = false;
+                self.proxy_runtime.restart_phase = RestartPhase::Idle;
                 self.proxy_runtime.status = ProxyStatus::Stopped;
-                self.proxy_runtime.restart_after_stop = false;
-                self.proxy_runtime.pending_restart_plan = None;
             }
             BackgroundTask::ProxyIps => self.metrics_state.proxy_ips_in_flight = false,
             BackgroundTask::DelaySweep => self.metrics_state.delay_sweep_running = false,
@@ -1687,8 +1680,7 @@ impl App {
             BackgroundTask::BinaryRollback => self.binary_state.setup.rollback_in_flight = false,
             BackgroundTask::BinaryUpdateCheck => self.binary_state.update_check_in_flight = false,
             BackgroundTask::Preflight => {
-                self.proxy_runtime.preflight_in_flight = false;
-                self.proxy_runtime.restart_in_progress = false;
+                self.proxy_runtime.restart_phase = RestartPhase::Idle;
             }
             BackgroundTask::Metrics => {
                 self.proxy_runtime.metrics_task = None;
@@ -1791,6 +1783,15 @@ impl App {
             self.proxy_runtime.status,
             ProxyStatus::Starting | ProxyStatus::Stopping
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_restart_in_progress_for_test(&mut self, in_progress: bool) {
+        self.proxy_runtime.restart_phase = if in_progress {
+            RestartPhase::Starting
+        } else {
+            RestartPhase::Idle
+        };
     }
 
     fn start_or_stop(&mut self) {
@@ -1967,8 +1968,7 @@ impl App {
         }
         if self.proxy_runtime.status == ProxyStatus::Failed
             && self.proxy_runtime.proxy.is_none()
-            && !self.proxy_runtime.restart_in_progress
-            && !self.proxy_runtime.preflight_in_flight
+            && !self.proxy_runtime.restart_phase.in_progress()
             && !self.setup_busy()
             && self
                 .proxy_runtime
@@ -1981,7 +1981,7 @@ impl App {
             }
             changed = true;
         }
-        self.logger.flush();
+        self.logger.flush_async();
         changed
     }
 

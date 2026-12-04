@@ -20,7 +20,7 @@ use crate::app::{AppEvent, BackgroundTask};
 use crate::view::{DaemonStatus, View};
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(120);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
@@ -29,6 +29,26 @@ const CONTROL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 const MAX_PASTE_BYTES: usize = 64 * 1024;
 const MAX_INBOUND_MESSAGES_PER_SECOND: usize = 120;
+const MAX_TOTAL_INBOUND_MESSAGES_PER_SECOND: usize = 240;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RateBucket {
+    Input,
+    Control,
+}
+
+fn rate_bucket(message: &ClientMsg) -> RateBucket {
+    match message {
+        ClientMsg::Key { .. } | ClientMsg::Paste { .. } => RateBucket::Input,
+        ClientMsg::Hello { .. }
+        | ClientMsg::HelpViewport { .. }
+        | ClientMsg::DashboardViewport { .. }
+        | ClientMsg::LogDetailViewport { .. }
+        | ClientMsg::StartProxy
+        | ClientMsg::Status
+        | ClientMsg::Shutdown => RateBucket::Control,
+    }
+}
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const EVENT_QUEUE_SOFT_LIMIT: usize = 512;
@@ -355,7 +375,9 @@ async fn handle_client(
         }
     }
     let mut rate_window = std::time::Instant::now();
-    let mut rate_count = 0usize;
+    let mut input_count = 0usize;
+    let mut control_count = 0usize;
+    let mut total_count = 0usize;
     loop {
         if pressure.should_defer_input() {
             tokio::time::sleep(INPUT_BACKPRESSURE_DELAY).await;
@@ -379,15 +401,25 @@ async fn handle_client(
         };
         if rate_window.elapsed() >= Duration::from_secs(1) {
             rate_window = std::time::Instant::now();
-            rate_count = 0;
+            input_count = 0;
+            control_count = 0;
+            total_count = 0;
         }
-        if rate_count >= MAX_INBOUND_MESSAGES_PER_SECOND {
+        if total_count >= MAX_TOTAL_INBOUND_MESSAGES_PER_SECOND {
             continue;
         }
-        rate_count += 1;
+        total_count += 1;
         let Ok(message) = serde_json::from_str::<ClientMsg>(&line) else {
             continue;
         };
+        let counter = match rate_bucket(&message) {
+            RateBucket::Input => &mut input_count,
+            RateBucket::Control => &mut control_count,
+        };
+        if *counter >= MAX_INBOUND_MESSAGES_PER_SECOND {
+            continue;
+        }
+        *counter += 1;
         match message {
             ClientMsg::Hello { .. } => {}
             ClientMsg::Key { code, ctrl, alt } if viewer => {
@@ -808,6 +840,29 @@ mod tests {
             }
             _ => panic!("expected hello"),
         }
+    }
+
+    #[test]
+    fn input_and_control_messages_use_separate_rate_buckets() {
+        assert_eq!(
+            rate_bucket(&ClientMsg::Key {
+                code: InputCode::Char('a'),
+                ctrl: false,
+                alt: false,
+            }),
+            RateBucket::Input
+        );
+        assert_eq!(
+            rate_bucket(&ClientMsg::Paste {
+                text: "x".to_string()
+            }),
+            RateBucket::Input
+        );
+        assert_eq!(
+            rate_bucket(&ClientMsg::DashboardViewport { max_scroll: 1 }),
+            RateBucket::Control
+        );
+        assert_eq!(rate_bucket(&ClientMsg::Status), RateBucket::Control);
     }
 
     #[test]
@@ -1242,8 +1297,8 @@ mod tests {
 
     #[test]
     fn incompatible_error_labels_daemon_and_client_versions() {
-        let message = incompatible_error(7, 4).to_string();
+        let message = incompatible_error(7, 5).to_string();
         assert!(message.contains("daemon protocol 7"), "{message}");
-        assert!(message.contains("client protocol 4"), "{message}");
+        assert!(message.contains("client protocol 5"), "{message}");
     }
 }

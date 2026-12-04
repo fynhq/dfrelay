@@ -487,7 +487,7 @@ async fn restart_in_progress_blocks_keys_except_detach() {
     app.metrics_state.nodes = vec![node("one"), node("two")];
     app.ui_state.page = Page::Nodes;
     app.ui_state.selected = 0;
-    app.proxy_runtime.restart_in_progress = true;
+    app.set_restart_in_progress_for_test(true);
     let mut rx = attach_client(&mut app, 11, true).await;
 
     app.handle_key(key(KeyCode::Char('j')));
@@ -1398,7 +1398,7 @@ async fn unchanged_subscription_refresh_skips_the_restart() {
         .subscription_state
         .pending_restart_subscription
         .is_none());
-    assert!(!app.proxy_runtime.restart_in_progress);
+    assert!(!app.proxy_runtime.restart_phase.in_progress());
 }
 
 #[tokio::test]
@@ -2293,6 +2293,35 @@ async fn pasted_text_is_inserted_into_the_active_form_and_sanitized() {
 }
 
 #[tokio::test]
+async fn view_only_carries_rows_needed_by_the_active_page() {
+    let (mut app, _dir) = test_app().await;
+    app.subscription_state
+        .subscriptions
+        .push(empty_runtime(SubscriptionConfig {
+            id: "s-1".to_string(),
+            name: "example".to_string(),
+            url: "https://example.com/sub".to_string(),
+            enabled: true,
+        }));
+    app.binary_state.setup.candidates = vec![InboxCandidate {
+        path: std::path::PathBuf::from("/inbox/sing-box.tar.gz"),
+        label: "sing-box.tar.gz".to_string(),
+        has_checksum: true,
+    }];
+
+    let dashboard = app.view();
+    assert_eq!(dashboard.subscription_count, 1);
+    assert!(dashboard.subscriptions.is_empty());
+    assert!(dashboard.setup.candidates.is_empty());
+
+    app.ui_state.page = Page::Subscriptions;
+    assert_eq!(app.view().subscriptions.len(), 1);
+
+    app.ui_state.overlay = Some(Overlay::Setup { selected: 0 });
+    assert_eq!(app.view().setup.candidates.len(), 1);
+}
+
+#[tokio::test]
 async fn stale_selection_completions_do_not_change_preferred_node() {
     let (mut app, _dir) = test_app().await;
     let generation = app
@@ -2349,11 +2378,16 @@ async fn preflight_failure_restores_a_pending_subscription_apply() {
     assert!(app.subscription_state.pending_refresh_apply.is_some());
     app.subscription_state.pending_refresh_apply = None;
 
+    app.proxy_runtime.restart_phase = RestartPhase::Preflight {
+        id: 7,
+        revalidations: 0,
+        force: false,
+    };
     let plan = app.current_start_plan();
-    app.finish_restart_after_preflight(plan, Err("check failed".to_string()));
+    app.finish_restart_after_preflight(7, plan, Err("check failed".to_string()));
 
     assert!(app.subscription_state.pending_refresh_apply.is_some());
-    assert!(!app.proxy_runtime.restart_in_progress);
+    assert!(!app.proxy_runtime.restart_phase.in_progress());
 }
 
 #[tokio::test]
@@ -2456,24 +2490,154 @@ async fn preflight_revalidation_is_bounded() {
     app.metrics_state.nodes = vec![node("one")];
     let stale = app.current_start_plan();
     app.metrics_state.nodes = vec![node("two")];
+    app.proxy_runtime.restart_phase = RestartPhase::Preflight {
+        id: 1,
+        revalidations: 0,
+        force: false,
+    };
     for expected in 1..=MAX_PREFLIGHT_REVALIDATIONS {
+        let id = match &app.proxy_runtime.restart_phase {
+            RestartPhase::Preflight { id, .. } => *id,
+            other => panic!("expected preflight phase, got {other:?}"),
+        };
         app.handle_event(AppEvent::PreflightDone {
+            id,
             plan: Box::new(stale.clone()),
             result: Ok(()),
         })
         .await;
-        assert_eq!(app.proxy_runtime.preflight_revalidations, expected);
-        assert!(app.proxy_runtime.preflight_in_flight);
+        match &app.proxy_runtime.restart_phase {
+            RestartPhase::Preflight {
+                revalidations,
+                force,
+                ..
+            } => {
+                assert_eq!(*revalidations, expected);
+                assert_eq!(*force, expected >= MAX_PREFLIGHT_REVALIDATIONS);
+            }
+            other => panic!("expected preflight phase, got {other:?}"),
+        }
     }
-    assert!(app.proxy_runtime.preflight_force);
+    let id = match &app.proxy_runtime.restart_phase {
+        RestartPhase::Preflight { id, .. } => *id,
+        other => panic!("expected preflight phase, got {other:?}"),
+    };
     app.handle_event(AppEvent::PreflightDone {
+        id,
         plan: Box::new(stale.clone()),
         result: Ok(()),
     })
     .await;
-    assert_eq!(app.proxy_runtime.preflight_revalidations, 0);
-    assert!(!app.proxy_runtime.preflight_force);
-    assert!(!app.proxy_runtime.restart_in_progress);
+    assert!(matches!(
+        app.proxy_runtime.restart_phase,
+        RestartPhase::Idle
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn app_starts_and_stops_a_fake_sing_box() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::net::TcpListener;
+
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .map(|output| !output.status.success())
+        .unwrap_or(true)
+    {
+        eprintln!("skipping fake app lifecycle test: python3 is unavailable");
+        return;
+    }
+
+    async fn wait_for_proxy_event(app: &mut App) -> AppEvent {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let event = tokio::time::timeout(remaining, app.events_rx.recv())
+                .await
+                .expect("proxy lifecycle event timed out")
+                .expect("app event channel closed");
+            if matches!(
+                &event,
+                AppEvent::ProxyStarted { .. } | AppEvent::ProxyStopped { .. }
+            ) {
+                return event;
+            }
+            app.handle_event(event).await;
+        }
+    }
+
+    let (mut app, _dir) = test_app().await;
+    let script = r#"#!/bin/sh
+if [ "$1" = version ]; then echo "sing-box version 1.14.4"; exit 0; fi
+if [ "$1" = check ]; then exit 0; fi
+exec python3 -c 'import json,socket,sys,time
+c=json.load(open(sys.argv[1]))
+p=[i["listen_port"] for i in c["inbounds"] if i["type"]=="mixed"][0]
+s=socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", p))
+s.listen(16)
+time.sleep(30)' "$3"
+"#;
+    let binary = app.paths.binary();
+    std::fs::write(&binary, script).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    app.config.port = listener.local_addr().unwrap().port();
+    drop(listener);
+    app.config.enable_ipv6 = false;
+    app.metrics_state.nodes = vec![node("A")];
+
+    app.start_proxy().unwrap();
+    let event = wait_for_proxy_event(&mut app).await;
+    app.handle_event(event).await;
+    assert_eq!(app.proxy_runtime.status, ProxyStatus::Running);
+    assert!(app.proxy_runtime.proxy.is_some());
+
+    app.stop_proxy();
+    let event = wait_for_proxy_event(&mut app).await;
+    app.handle_event(event).await;
+    assert_eq!(app.proxy_runtime.status, ProxyStatus::Stopped);
+    assert!(app.proxy_runtime.proxy.is_none());
+    assert!(matches!(
+        app.proxy_runtime.restart_phase,
+        RestartPhase::Idle
+    ));
+}
+
+#[tokio::test]
+async fn stale_preflight_completion_is_ignored() {
+    let (mut app, _dir) = test_app().await;
+    app.proxy_runtime.restart_phase = RestartPhase::Preflight {
+        id: 2,
+        revalidations: 1,
+        force: false,
+    };
+    let plan = app.current_start_plan();
+    app.finish_restart_after_preflight(1, plan, Ok(()));
+    assert!(matches!(
+        app.proxy_runtime.restart_phase,
+        RestartPhase::Preflight { id: 2, .. }
+    ));
+}
+
+#[tokio::test]
+async fn stopping_the_proxy_cancels_preflight_completion() {
+    let (mut app, _dir) = test_app().await;
+    app.proxy_runtime.restart_phase = RestartPhase::Preflight {
+        id: 1,
+        revalidations: 0,
+        force: false,
+    };
+    let plan = app.current_start_plan();
+    app.stop_proxy();
+    app.finish_restart_after_preflight(1, plan, Ok(()));
+    assert!(matches!(
+        app.proxy_runtime.restart_phase,
+        RestartPhase::Idle
+    ));
 }
 
 #[tokio::test]
@@ -2523,7 +2687,7 @@ async fn proxy_start_failure_restores_previous_plan() {
     })
     .await;
     assert_eq!(app.proxy_runtime.status, ProxyStatus::Starting);
-    assert!(app.proxy_runtime.restart_in_progress);
+    assert!(app.proxy_runtime.restart_phase.in_progress());
     assert!(app.proxy_runtime.restart_fallback_plan.is_none());
     assert!(app.proxy_runtime.start_task.is_some());
     assert!(app.proxy_runtime.restart_at.is_none());
@@ -2545,7 +2709,7 @@ async fn proxy_start_failure_with_failed_fallback_schedules_restart() {
     })
     .await;
     assert_eq!(app.proxy_runtime.status, ProxyStatus::Failed);
-    assert!(!app.proxy_runtime.restart_in_progress);
+    assert!(!app.proxy_runtime.restart_phase.in_progress());
     assert!(app.proxy_runtime.restart_at.is_some());
     assert!(matches!(app.ui_state.overlay, Some(Overlay::Setup { .. })));
     assert_eq!(app.ui_state.last_error.as_deref(), Some("boom"));
@@ -2565,7 +2729,7 @@ async fn proxy_start_failure_ignores_identical_fallback_plan() {
     })
     .await;
     assert_eq!(app.proxy_runtime.status, ProxyStatus::Failed);
-    assert!(!app.proxy_runtime.restart_in_progress);
+    assert!(!app.proxy_runtime.restart_phase.in_progress());
     assert!(app.proxy_runtime.restart_at.is_some());
     assert!(app.ui_state.overlay.is_none());
 }

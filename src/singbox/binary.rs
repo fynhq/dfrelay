@@ -30,6 +30,14 @@ pub struct BinaryMetadata {
     pub verified: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InstallJournal {
+    old_metadata: Option<String>,
+    new_metadata: BinaryMetadata,
+    old_size: Option<u64>,
+    new_size: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct ReleaseAsset {
     pub version: String,
@@ -146,6 +154,26 @@ impl BinaryManager {
     pub fn previous_metadata(&self) -> Option<BinaryMetadata> {
         let text = fs::read_to_string(self.paths.previous_binary_metadata()).ok()?;
         serde_json::from_str(&text).ok()
+    }
+
+    fn install_journal_path(&self) -> PathBuf {
+        self.paths.bin_dir.join("install.journal")
+    }
+
+    fn read_install_journal(&self) -> Option<InstallJournal> {
+        let text = fs::read_to_string(self.install_journal_path()).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    fn write_install_journal(&self, journal: &InstallJournal) -> Result<(), BinaryError> {
+        let text = serde_json::to_string_pretty(journal)
+            .map_err(|err| BinaryError::Version(err.to_string()))?;
+        fsutil::write_private_atomic(&self.install_journal_path(), text.as_bytes())?;
+        Ok(())
+    }
+
+    fn remove_install_journal(&self) {
+        let _ = fs::remove_file(self.install_journal_path());
     }
 
     pub async fn version(&self, binary: &Path) -> Result<String, BinaryError> {
@@ -541,17 +569,8 @@ impl BinaryManager {
         let current_metadata = fs::read_to_string(self.paths.binary_metadata()).ok();
         let had_target = target.is_file();
         let staging = self.paths.bin_dir.join("sing-box.swap");
-
-        if had_target {
-            fs::rename(&target, &staging)?;
-        }
-        if let Err(err) = fs::rename(temp, &target) {
-            if had_target {
-                let _ = fs::rename(&staging, &target);
-            }
-            return Err(err.into());
-        }
-
+        let old_size = fs::metadata(&target).ok().map(|metadata| metadata.len());
+        let new_size = fs::metadata(temp)?.len();
         let metadata = BinaryMetadata {
             version: version.to_string(),
             source: source.display().to_string(),
@@ -561,14 +580,33 @@ impl BinaryManager {
                 .to_string(),
             verified,
         };
+        self.write_install_journal(&InstallJournal {
+            old_metadata: current_metadata.clone(),
+            new_metadata: metadata.clone(),
+            old_size,
+            new_size,
+        })?;
+
+        if had_target {
+            if let Err(err) = fs::rename(&target, &staging) {
+                self.remove_install_journal();
+                return Err(err.into());
+            }
+        }
+        if let Err(err) = fs::rename(temp, &target) {
+            if had_target && fs::rename(&staging, &target).is_err() {
+                return Err(err.into());
+            }
+            self.remove_install_journal();
+            return Err(err.into());
+        }
+
         if let Err(err) = self.write_metadata(&metadata) {
             let _ = fs::remove_file(&target);
-            if had_target {
-                let _ = fs::rename(&staging, &target);
-            }
-            if let Some(text) = current_metadata.as_deref() {
-                let _ =
-                    fsutil::write_private_atomic(&self.paths.binary_metadata(), text.as_bytes());
+            let restored = !had_target || fs::rename(&staging, &target).is_ok();
+            if restored {
+                self.restore_raw_metadata(&current_metadata);
+                self.remove_install_journal();
             }
             return Err(err);
         }
@@ -586,6 +624,7 @@ impl BinaryManager {
                 ),
             );
         }
+        self.remove_install_journal();
         Ok(metadata)
     }
 
@@ -626,6 +665,11 @@ impl BinaryManager {
 
     fn recover_interrupted_install(&self, target: &Path, previous: &Path) {
         let staging = self.paths.bin_dir.join("sing-box.swap");
+        if let Some(journal) = self.read_install_journal() {
+            self.recover_journal(target, previous, &staging, &journal);
+            self.remove_install_journal();
+            return;
+        }
         if !staging.is_file() {
             return;
         }
@@ -634,11 +678,68 @@ impl BinaryManager {
         } else if !previous.is_file() {
             let _ = fs::rename(&staging, previous);
         } else {
-            let recovered = self.paths.bin_dir.join("sing-box.recovered");
-            if fs::rename(&staging, &recovered).is_err() {
-                let _ = fs::remove_file(&recovered);
-                let _ = fs::rename(&staging, &recovered);
+            self.preserve_recovered(&staging);
+        }
+    }
+
+    fn recover_journal(
+        &self,
+        target: &Path,
+        previous: &Path,
+        staging: &Path,
+        journal: &InstallJournal,
+    ) {
+        let target_exists = target.is_file();
+        let staging_exists = staging.is_file();
+        if !target_exists {
+            if staging_exists {
+                let _ = fs::rename(staging, target);
+                self.restore_raw_metadata(&journal.old_metadata);
             }
+            return;
+        }
+        if journal_target_is_new(target, journal) {
+            if self.write_metadata(&journal.new_metadata).is_ok() {
+                if staging_exists {
+                    let _ = self.archive_previous_binary(
+                        staging,
+                        previous,
+                        journal.old_metadata.as_deref(),
+                    );
+                }
+            } else if staging_exists {
+                self.preserve_recovered(staging);
+            }
+            return;
+        }
+        if journal_target_is_old(target, journal) {
+            if staging_exists {
+                self.preserve_recovered(staging);
+            }
+            return;
+        }
+        if staging_exists {
+            self.preserve_recovered(staging);
+        }
+    }
+
+    fn restore_raw_metadata(&self, metadata: &Option<String>) {
+        match metadata.as_deref() {
+            Some(text) => {
+                let _ =
+                    fsutil::write_private_atomic(&self.paths.binary_metadata(), text.as_bytes());
+            }
+            None => {
+                let _ = remove_file_if_exists(&self.paths.binary_metadata());
+            }
+        }
+    }
+
+    fn preserve_recovered(&self, staging: &Path) {
+        let recovered = self.paths.bin_dir.join("sing-box.recovered");
+        if fs::rename(staging, &recovered).is_err() {
+            let _ = fs::remove_file(&recovered);
+            let _ = fs::rename(staging, &recovered);
         }
     }
 
@@ -1161,6 +1262,46 @@ fn extract_zip_to<R: Read + io::Seek, W: Write>(
     }
 }
 
+fn journal_target_is_new(target: &Path, journal: &InstallJournal) -> bool {
+    if let Some(old) = journal
+        .old_metadata
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<BinaryMetadata>(text).ok())
+    {
+        if metadata_matches_binary(&old, target) {
+            return false;
+        }
+    }
+    if metadata_matches_binary(&journal.new_metadata, target) {
+        return true;
+    }
+    if journal.new_metadata.sha256.is_none() {
+        let len = fs::metadata(target).map(|metadata| metadata.len()).ok();
+        if journal.old_size.is_some_and(|size| Some(size) == len) {
+            return false;
+        }
+        if Some(journal.new_size) == len {
+            return true;
+        }
+    }
+    false
+}
+
+fn journal_target_is_old(target: &Path, journal: &InstallJournal) -> bool {
+    if let Some(old) = journal
+        .old_metadata
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<BinaryMetadata>(text).ok())
+    {
+        if metadata_matches_binary(&old, target) {
+            return true;
+        }
+    }
+    journal.new_metadata.sha256.is_none()
+        && journal.old_size.is_some()
+        && fs::metadata(target).map(|metadata| metadata.len()).ok() == journal.old_size
+}
+
 fn metadata_matches_binary(metadata: &BinaryMetadata, binary: &Path) -> bool {
     metadata.sha256.as_deref().is_some_and(|expected| {
         sha256_file(binary).is_ok_and(|actual| actual.eq_ignore_ascii_case(expected))
@@ -1601,6 +1742,96 @@ mod tests {
             b"unidentified"
         );
         assert!(!paths.bin_dir.join("sing-box.swap").exists());
+    }
+
+    #[test]
+    fn install_journal_finishes_a_replaced_binary_and_archives_the_swap() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure().unwrap();
+        let manager = BinaryManager::new(paths.clone());
+        let old = BinaryMetadata {
+            version: "1.0.0".to_string(),
+            source: "test".to_string(),
+            sha256: Some(sha256_hex(b"old")),
+            installed_at: "2026-11-01 00:00:00".to_string(),
+            verified: true,
+        };
+        let new = BinaryMetadata {
+            version: "1.1.0".to_string(),
+            source: "test".to_string(),
+            sha256: Some(sha256_hex(b"new")),
+            installed_at: "2026-11-02 00:00:00".to_string(),
+            verified: true,
+        };
+        fs::write(paths.binary(), b"new").unwrap();
+        fs::write(paths.previous_binary(), b"older").unwrap();
+        fs::write(paths.bin_dir.join("sing-box.swap"), b"old").unwrap();
+        fs::write(
+            paths.binary_metadata(),
+            serde_json::to_string_pretty(&old).unwrap(),
+        )
+        .unwrap();
+        manager
+            .write_install_journal(&InstallJournal {
+                old_metadata: Some(serde_json::to_string_pretty(&old).unwrap()),
+                new_metadata: new.clone(),
+                old_size: Some(3),
+                new_size: 3,
+            })
+            .unwrap();
+
+        manager.recover_install();
+
+        assert_eq!(fs::read(paths.binary()).unwrap(), b"new");
+        assert_eq!(fs::read(paths.previous_binary()).unwrap(), b"old");
+        assert_eq!(manager.metadata().unwrap().version, new.version);
+        assert_eq!(manager.previous_metadata().unwrap().version, old.version);
+        assert!(!paths.bin_dir.join("sing-box.swap").exists());
+        assert!(!manager.install_journal_path().exists());
+    }
+
+    #[test]
+    fn install_journal_restores_an_interrupted_swap() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure().unwrap();
+        let manager = BinaryManager::new(paths.clone());
+        let old = BinaryMetadata {
+            version: "1.0.0".to_string(),
+            source: "test".to_string(),
+            sha256: Some(sha256_hex(b"old")),
+            installed_at: "2026-11-01 00:00:00".to_string(),
+            verified: true,
+        };
+        let new = BinaryMetadata {
+            version: "1.1.0".to_string(),
+            source: "test".to_string(),
+            sha256: Some(sha256_hex(b"new")),
+            installed_at: "2026-11-02 00:00:00".to_string(),
+            verified: true,
+        };
+        fs::write(paths.bin_dir.join("sing-box.swap"), b"old").unwrap();
+        fs::write(
+            paths.binary_metadata(),
+            serde_json::to_string_pretty(&old).unwrap(),
+        )
+        .unwrap();
+        manager
+            .write_install_journal(&InstallJournal {
+                old_metadata: Some(serde_json::to_string_pretty(&old).unwrap()),
+                new_metadata: new,
+                old_size: Some(3),
+                new_size: 3,
+            })
+            .unwrap();
+
+        manager.recover_install();
+
+        assert_eq!(fs::read(paths.binary()).unwrap(), b"old");
+        assert_eq!(manager.metadata().unwrap().version, old.version);
+        assert!(!paths.bin_dir.join("sing-box.swap").exists());
+        assert!(!manager.install_journal_path().exists());
     }
 
     #[test]

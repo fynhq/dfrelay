@@ -3,7 +3,9 @@ use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use jiff::civil::Date;
@@ -15,6 +17,8 @@ use crate::fsutil;
 const MAX_BUFFER_LINES: usize = 2000;
 const RETENTION_DAYS: i64 = 7;
 const LOG_FAILURE_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+const WRITER_QUEUE: usize = 4096;
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -309,7 +313,6 @@ type LogFile = BufWriter<Box<dyn Write + Send>>;
 struct Inner {
     dir: PathBuf,
     date: String,
-    file: Option<LogFile>,
     lines: VecDeque<LogLine>,
     app_level: LogLevel,
     singbox_level: LogLevel,
@@ -349,35 +352,139 @@ impl Inner {
     }
 }
 
-impl Drop for Inner {
-    fn drop(&mut self) {
-        if let Some(file) = self.file.as_mut() {
-            let _ = file.flush();
+enum WriterMsg {
+    Write {
+        date: String,
+        line: LogLine,
+        flush: bool,
+    },
+    Flush(Option<SyncSender<()>>),
+    #[cfg(test)]
+    Replace {
+        writer: Box<dyn Write + Send>,
+        ack: SyncSender<()>,
+    },
+}
+
+struct LogWriter {
+    inner: Arc<Mutex<Inner>>,
+    date: String,
+    file: Option<LogFile>,
+}
+
+impl LogWriter {
+    fn run(mut self, rx: Receiver<WriterMsg>) {
+        while let Ok(message) = rx.recv() {
+            match message {
+                WriterMsg::Write { date, line, flush } => self.write(&date, &line, flush),
+                WriterMsg::Flush(ack) => {
+                    self.flush();
+                    if let Some(ack) = ack {
+                        let _ = ack.send(());
+                    }
+                }
+                #[cfg(test)]
+                WriterMsg::Replace { writer, ack } => {
+                    self.flush();
+                    self.date = today();
+                    let writer: Box<dyn Write + Send> = writer;
+                    self.file = Some(BufWriter::new(writer));
+                    let _ = ack.send(());
+                }
+            }
         }
+        self.flush();
+    }
+
+    fn write(&mut self, date: &str, line: &LogLine, flush: bool) {
+        if self.file.is_none() || date != self.date {
+            self.rotate(date);
+        }
+        let result = match self.file.as_mut() {
+            Some(file) => write_log_line(file, line, flush),
+            None => Ok(()),
+        };
+        if let Err(err) = result {
+            self.file = None;
+            self.warn(&format!("log file write failed ({:?})", err.kind()));
+        }
+    }
+
+    fn rotate(&mut self, date: &str) {
+        self.flush();
+        let dir = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .dir
+            .clone();
+        self.date = date.to_string();
+        match open_log_file(&dir, date) {
+            Ok(file) => {
+                let writer: Box<dyn Write + Send> = Box::new(file);
+                self.file = Some(BufWriter::new(writer));
+                let mut inner = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                inner.date = date.to_string();
+            }
+            Err(err) => {
+                self.file = None;
+                self.warn(&format!("log file open failed ({:?})", err.kind()));
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        let result = match self.file.as_mut() {
+            Some(file) => file.flush(),
+            None => Ok(()),
+        };
+        if let Err(err) = result {
+            self.file = None;
+            self.warn(&format!("log file flush failed ({:?})", err.kind()));
+        }
+    }
+
+    fn warn(&self, message: &str) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.warn_internal(message);
     }
 }
 
 #[derive(Clone)]
 pub struct Logger {
     inner: Arc<Mutex<Inner>>,
+    writer: SyncSender<WriterMsg>,
 }
 
 impl Logger {
     pub fn new(dir: &Path, app_level: LogLevel, singbox_level: LogLevel) -> std::io::Result<Self> {
         fsutil::ensure_owned_private_dir(dir)?;
-        let inner = Inner {
+        let date = today();
+        let inner = Arc::new(Mutex::new(Inner {
             dir: dir.to_path_buf(),
-            date: today(),
-            file: None,
+            date: date.clone(),
             lines: VecDeque::new(),
             app_level,
             singbox_level,
             last_warning: None,
             suppressed_warnings: 0,
+        }));
+        let (writer, writer_rx) = mpsc::sync_channel(WRITER_QUEUE);
+        let log_writer = LogWriter {
+            inner: inner.clone(),
+            date,
+            file: None,
         };
-        let logger = Self {
-            inner: Arc::new(Mutex::new(inner)),
-        };
+        let _writer_thread = thread::Builder::new()
+            .name("dfrelay-log".to_string())
+            .spawn(move || log_writer.run(writer_rx))?;
+        let logger = Self { inner, writer };
         logger.cleanup_old();
         Ok(logger)
     }
@@ -406,31 +513,10 @@ impl Logger {
 
         let now = ZonedDateTime::now();
         let date = now.date().to_string();
-        if date != inner.date || inner.file.is_none() {
-            if let Some(mut file) = inner.file.take() {
-                let flush_result = file.flush();
-                if let Err(err) = flush_result {
-                    inner.warn_internal(&format!("log file flush failed ({:?})", err.kind()));
-                }
-            }
-            inner.date = date;
-            match open_log_file(&inner.dir, &inner.date) {
-                Ok(file) => {
-                    let writer: Box<dyn Write + Send> = Box::new(file);
-                    inner.file = Some(BufWriter::new(writer));
-                }
-                Err(err) => {
-                    inner.warn_internal(&format!("log file open failed ({:?})", err.kind()));
-                }
-            }
-            drop(inner);
-            self.cleanup_old();
-            inner = match self.inner.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+        let date_changed = date != inner.date;
+        if date_changed {
+            inner.date = date.clone();
         }
-
         let message: String = message.into();
         let line = LogLine {
             timestamp: now.strftime("%Y-%m-%d %H:%M:%S%.3f").to_string(),
@@ -438,18 +524,24 @@ impl Logger {
             component,
             message: crate::text::sanitize_owned(message),
         };
-
-        let write_result = match inner.file.as_mut() {
-            Some(file) => write_log_line(file, &line, level <= LogLevel::Warn),
-            None => Ok(()),
-        };
-        if let Err(err) = write_result {
-            inner.file = None;
-            inner.warn_internal(&format!("log file write failed ({:?})", err.kind()));
-        }
-        inner.lines.push_back(line);
+        inner.lines.push_back(line.clone());
         while inner.lines.len() > MAX_BUFFER_LINES {
             inner.lines.pop_front();
+        }
+        let queued = self
+            .writer
+            .try_send(WriterMsg::Write {
+                date,
+                line,
+                flush: level <= LogLevel::Warn,
+            })
+            .is_ok();
+        if !queued {
+            inner.warn_internal("log writer queue is full or unavailable; file write skipped");
+        }
+        drop(inner);
+        if date_changed {
+            self.cleanup_old();
         }
     }
 
@@ -508,17 +600,25 @@ impl Logger {
     }
 
     pub fn flush(&self) {
-        let mut inner = match self.inner.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let result = match inner.file.as_mut() {
-            Some(file) => file.flush(),
-            None => Ok(()),
-        };
-        if let Err(err) = result {
-            inner.file = None;
-            inner.warn_internal(&format!("log file flush failed ({:?})", err.kind()));
+        let (ack, done) = mpsc::sync_channel(1);
+        if self.writer.send(WriterMsg::Flush(Some(ack))).is_err() {
+            self.internal_warning("log writer is unavailable; flush skipped");
+            return;
+        }
+        if done.recv_timeout(FLUSH_TIMEOUT).is_err() {
+            self.internal_warning("log writer did not flush within the timeout");
+        }
+    }
+
+    pub fn flush_async(&self) {
+        let _ = self.writer.try_send(WriterMsg::Flush(None));
+    }
+
+    #[cfg(test)]
+    pub fn replace_writer(&self, writer: Box<dyn Write + Send>) {
+        let (ack, done) = mpsc::sync_channel(1);
+        if self.writer.send(WriterMsg::Replace { writer, ack }).is_ok() {
+            let _ = done.recv_timeout(FLUSH_TIMEOUT);
         }
     }
 
@@ -681,6 +781,7 @@ mod tests {
         let recent = logger.recent(MAX_BUFFER_LINES + 100);
         assert_eq!(recent.len(), MAX_BUFFER_LINES);
         assert!(recent.last().unwrap().message.ends_with("2009"));
+        logger.flush();
         assert!(logger.current_file().exists());
     }
 
@@ -837,10 +938,7 @@ mod tests {
     }
 
     fn inject_file(logger: &Logger, writer: impl Write + Send + 'static) {
-        let mut inner = logger.inner.lock().unwrap();
-        inner.date = today();
-        let writer: Box<dyn Write + Send> = Box::new(writer);
-        inner.file = Some(BufWriter::new(writer));
+        logger.replace_writer(Box::new(writer));
     }
 
     #[test]
@@ -850,6 +948,7 @@ mod tests {
         inject_file(&logger, FailingWriter);
         // Exceed the BufWriter capacity so the injected write error surfaces immediately.
         logger.app(LogLevel::Info, "x".repeat(16 * 1024));
+        logger.flush();
 
         let warning = logger
             .recent(10)
@@ -906,6 +1005,7 @@ mod tests {
         logger.app(LogLevel::Info, "one");
         logger.app(LogLevel::Info, "two");
         logger.app(LogLevel::Info, "three");
+        logger.flush();
         let warnings: Vec<_> = logger
             .recent(10)
             .into_iter()
@@ -916,6 +1016,7 @@ mod tests {
 
         logger.inner.lock().unwrap().last_warning = None;
         logger.app(LogLevel::Info, "four");
+        logger.flush();
         let warnings: Vec<_> = logger
             .recent(10)
             .into_iter()

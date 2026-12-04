@@ -50,6 +50,27 @@ impl RuntimeTopology {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) enum RestartPhase {
+    #[default]
+    Idle,
+    Preflight {
+        id: u64,
+        revalidations: u32,
+        force: bool,
+    },
+    Stopping {
+        plan: Box<StartPlan>,
+    },
+    Starting,
+}
+
+impl RestartPhase {
+    pub(crate) fn in_progress(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+}
+
 pub(crate) struct ProxyRuntime {
     pub(crate) status: ProxyStatus,
     pub(crate) proxy: Option<RunningProxy>,
@@ -57,17 +78,13 @@ pub(crate) struct ProxyRuntime {
     pub(crate) metrics_task: Option<JoinHandle<()>>,
     pub(crate) start_task: Option<JoinHandle<()>>,
     pub(crate) stop_task: Option<JoinHandle<()>>,
-    pub(crate) restart_in_progress: bool,
-    pub(crate) restart_after_stop: bool,
-    pub(crate) preflight_in_flight: bool,
-    pub(crate) preflight_revalidations: u32,
-    pub(crate) preflight_force: bool,
+    pub(crate) restart_phase: RestartPhase,
+    pub(crate) preflight_seq: u64,
     pub(crate) restart_attempts: u32,
     pub(crate) restart_at: Option<Instant>,
     pub(crate) stable_reset_at: Option<Instant>,
     pub(crate) topology: RuntimeTopology,
     pub(crate) last_running_plan: Option<StartPlan>,
-    pub(crate) pending_restart_plan: Option<StartPlan>,
     pub(crate) restart_fallback_plan: Option<StartPlan>,
     pub(crate) epoch: u64,
 }
@@ -81,17 +98,13 @@ impl Default for ProxyRuntime {
             metrics_task: None,
             start_task: None,
             stop_task: None,
-            restart_in_progress: false,
-            restart_after_stop: false,
-            preflight_in_flight: false,
-            preflight_revalidations: 0,
-            preflight_force: false,
+            restart_phase: RestartPhase::Idle,
+            preflight_seq: 0,
             restart_attempts: 0,
             restart_at: None,
             stable_reset_at: None,
             topology: RuntimeTopology::default(),
             last_running_plan: None,
-            pending_restart_plan: None,
             restart_fallback_plan: None,
             epoch: 0,
         }
@@ -116,7 +129,7 @@ impl App {
     }
 
     pub(super) fn auto_restart_after_change(&mut self) -> bool {
-        if self.proxy_runtime.restart_in_progress {
+        if self.proxy_runtime.restart_phase.in_progress() {
             return false;
         }
         if self.proxy_runtime.status != ProxyStatus::Running || self.proxy_runtime.proxy.is_none() {
@@ -180,14 +193,22 @@ impl App {
     }
 
     pub(super) fn begin_restart(&mut self) -> bool {
-        if self.proxy_runtime.preflight_in_flight || self.proxy_runtime.restart_in_progress {
+        self.begin_restart_at(0, false)
+    }
+
+    fn begin_restart_at(&mut self, revalidations: u32, force: bool) -> bool {
+        if self.proxy_runtime.restart_phase.in_progress() {
             return false;
         }
+        let force = force || revalidations >= MAX_PREFLIGHT_REVALIDATIONS;
         self.ui_state.confirm = ConfirmAction::None;
-        self.proxy_runtime.preflight_in_flight = true;
-        self.proxy_runtime.restart_in_progress = true;
-        self.proxy_runtime.preflight_force =
-            self.proxy_runtime.preflight_revalidations >= MAX_PREFLIGHT_REVALIDATIONS;
+        self.proxy_runtime.preflight_seq = self.proxy_runtime.preflight_seq.wrapping_add(1);
+        let id = self.proxy_runtime.preflight_seq;
+        self.proxy_runtime.restart_phase = RestartPhase::Preflight {
+            id,
+            revalidations,
+            force,
+        };
         self.notify(self.text().msg_restarting);
         let paths = self.paths.clone();
         let plan = self.current_start_plan();
@@ -203,6 +224,7 @@ impl App {
             .await
             .map_err(|err| err.to_string());
             let _ = tx.send(AppEvent::PreflightDone {
+                id,
                 plan: Box::new(plan),
                 result,
             });
@@ -212,15 +234,25 @@ impl App {
 
     pub(super) fn finish_restart_after_preflight(
         &mut self,
+        id: u64,
         plan: StartPlan,
         result: Result<(), String>,
     ) {
-        self.proxy_runtime.preflight_in_flight = false;
+        let (current_id, revalidations, force) = match &self.proxy_runtime.restart_phase {
+            RestartPhase::Preflight {
+                id,
+                revalidations,
+                force,
+            } => (*id, *revalidations, *force),
+            _ => return,
+        };
+        if current_id != id {
+            return;
+        }
         match result {
             Ok(()) => {
-                if !self.proxy_runtime.preflight_force && plan != self.current_start_plan() {
-                    self.proxy_runtime.restart_in_progress = false;
-                    self.proxy_runtime.preflight_revalidations += 1;
+                if !force && plan != self.current_start_plan() {
+                    self.proxy_runtime.restart_phase = RestartPhase::Idle;
                     self.logger.app(
                         LogLevel::Info,
                         "restart preflight invalidated by a state change; revalidating",
@@ -228,33 +260,27 @@ impl App {
                     if self.proxy_runtime.proxy.is_some()
                         || self.proxy_runtime.status == ProxyStatus::Running
                     {
-                        self.begin_restart();
+                        self.begin_restart_at(revalidations.saturating_add(1), force);
                     } else {
                         let _ = self.start_proxy();
                     }
                     return;
                 }
-                if self.proxy_runtime.preflight_force {
+                if force {
                     self.logger.app(
                         LogLevel::Warn,
                         "restart preflight revalidation limit reached; applying the last preflighted plan",
                     );
                 }
-                self.proxy_runtime.preflight_revalidations = 0;
-                self.proxy_runtime.preflight_force = false;
                 if self.proxy_runtime.proxy.is_some() {
-                    self.proxy_runtime.restart_after_stop = true;
-                    self.proxy_runtime.pending_restart_plan = Some(plan);
-                    self.stop_proxy();
+                    self.stop_proxy_with_plan(plan);
                 } else {
-                    self.proxy_runtime.restart_in_progress = false;
+                    self.proxy_runtime.restart_phase = RestartPhase::Idle;
                     let _ = self.start_proxy_with_plan(plan, None);
                 }
             }
             Err(err) => {
-                self.proxy_runtime.restart_in_progress = false;
-                self.proxy_runtime.preflight_revalidations = 0;
-                self.proxy_runtime.preflight_force = false;
+                self.proxy_runtime.restart_phase = RestartPhase::Idle;
                 let message = format!("{}: {err}", self.text().msg_preflight_failed);
                 self.ui_state.last_error = Some(message.clone());
                 self.logger.app(LogLevel::Warn, message);
@@ -368,6 +394,14 @@ impl App {
     }
 
     pub(super) fn stop_proxy(&mut self) {
+        self.stop_proxy_inner(None);
+    }
+
+    fn stop_proxy_with_plan(&mut self, plan: StartPlan) {
+        self.stop_proxy_inner(Some(plan));
+    }
+
+    fn stop_proxy_inner(&mut self, restart_plan: Option<StartPlan>) {
         if let Some(task) = self.proxy_runtime.metrics_task.take() {
             task.abort();
         }
@@ -376,8 +410,12 @@ impl App {
         self.proxy_runtime.stable_reset_at = None;
         self.reset_metrics();
         let epoch = self.invalidate_proxy_generations();
-        self.proxy_runtime.preflight_revalidations = 0;
-        self.proxy_runtime.preflight_force = false;
+        self.proxy_runtime.restart_phase = match restart_plan {
+            Some(plan) => RestartPhase::Stopping {
+                plan: Box::new(plan),
+            },
+            None => RestartPhase::Idle,
+        };
         if let Some(proxy) = self.proxy_runtime.proxy.take() {
             self.proxy_runtime.status = ProxyStatus::Stopping;
             let logger = self.logger.clone();

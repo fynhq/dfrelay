@@ -39,6 +39,8 @@ struct ChildSignal {
     pid: u32,
     #[cfg(target_os = "linux")]
     pidfd: std::os::fd::RawFd,
+    #[cfg(target_os = "macos")]
+    start_time: Option<(u64, u64)>,
 }
 
 impl ChildSignal {
@@ -64,6 +66,8 @@ impl ChildSignal {
             pid,
             #[cfg(target_os = "linux")]
             pidfd,
+            #[cfg(target_os = "macos")]
+            start_time: process_start_time(pid),
         }
     }
 
@@ -92,8 +96,15 @@ impl ChildSignal {
         if self.pid == 0 {
             return Ok(());
         }
-        // SAFETY: kill has no memory-safety preconditions. Without pidfd this retains the
-        // documented pid-reuse window on non-Linux platforms.
+        #[cfg(target_os = "macos")]
+        if self
+            .start_time
+            .is_some_and(|start| process_start_time(self.pid) != Some(start))
+        {
+            return Ok(());
+        }
+        // SAFETY: kill has no memory-safety preconditions. macOS verifies the process
+        // start time first to close the pid-reuse window.
         let result = unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGTERM) };
         if result == 0 {
             Ok(())
@@ -135,6 +146,32 @@ fn configure_parent_death_signal(command: &mut Command) {
             }
             Ok(())
         });
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn process_start_time(pid: u32) -> Option<(u64, u64)> {
+    if pid == 0 {
+        return None;
+    }
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>();
+    // SAFETY: info points to a writable proc_bsdinfo and the size matches its layout.
+    let result = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size as libc::c_int,
+        )
+    };
+    if result == size as libc::c_int {
+        // SAFETY: proc_pidinfo reported that it filled the whole structure.
+        let info = unsafe { info.assume_init() };
+        Some((info.pbi_start_tvsec, info.pbi_start_tvusec))
+    } else {
+        None
     }
 }
 
