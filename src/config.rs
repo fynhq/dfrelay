@@ -605,7 +605,7 @@ mod tests {
         );
         for value in [
             "http://gh.example.com/",
-            "https://user:token@gh.example.com/",
+            "https://user:token@example.com/",
             "https://gh.example.com/?token=secret",
             "https://gh.example.com/#fragment",
             "not a url",
