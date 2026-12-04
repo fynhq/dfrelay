@@ -16,6 +16,8 @@ impl App {
             })
             .map(sanitize_owned);
         let show_nodes = self.ui_state.page == Page::Nodes;
+        let show_delays = matches!(self.ui_state.page, Page::Dashboard | Page::Nodes);
+        let show_ips = self.ui_state.page == Page::Dashboard;
         let filtered = if show_nodes {
             self.auto_candidate_tags()
         } else {
@@ -104,12 +106,28 @@ impl App {
             selected: self.ui_state.selected,
             preferred_node: self.selection_state.preferred_node.clone(),
             metrics,
-            node_delays: self.metrics_state.node_delays.clone(),
-            delay_testing: self.metrics_state.delay_testing.clone(),
+            node_delays: if show_delays {
+                self.metrics_state.node_delays.clone()
+            } else {
+                HashMap::new()
+            },
+            delay_testing: if show_delays {
+                self.metrics_state.delay_testing.clone()
+            } else {
+                HashSet::new()
+            },
             up_speed: self.metrics_state.up_speed,
             down_speed: self.metrics_state.down_speed,
-            local_ips: self.metrics_state.local_ips.clone(),
-            proxy_ips: self.metrics_state.proxy_ips.clone(),
+            local_ips: if show_ips {
+                self.metrics_state.local_ips.clone()
+            } else {
+                Vec::new()
+            },
+            proxy_ips: if show_ips {
+                self.metrics_state.proxy_ips.clone()
+            } else {
+                Vec::new()
+            },
             binary_version: self.binary_state.binary_version.clone().map(sanitize_owned),
             binary_verified: self.binary_state.binary_verified,
             binary_status,

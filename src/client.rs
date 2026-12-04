@@ -8,7 +8,9 @@ use anyhow::Context;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use crossterm::cursor::{Hide, Show};
-use crossterm::event::{self, Event, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind, KeyModifiers,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -33,6 +35,7 @@ use crate::view::View;
 
 enum InputEvent {
     Key(ClientMsg),
+    Paste(String),
     Resize,
 }
 
@@ -57,7 +60,7 @@ pub async fn run(socket: PathBuf, lang: Lang) -> anyhow::Result<()> {
         enable_raw_mode()?;
         let _guard = TerminalGuard;
         let mut out = stdout();
-        execute!(out, EnterAlternateScreen, Hide)?;
+        execute!(out, EnterAlternateScreen, Hide, EnableBracketedPaste)?;
         let backend = CrosstermBackend::new(out);
         let mut terminal = Terminal::new(backend)?;
         let palette = Palette::auto();
@@ -191,6 +194,9 @@ pub async fn run(socket: PathBuf, lang: Lang) -> anyhow::Result<()> {
                         InputEvent::Key(message) => {
                             let _ = out_tx.send(message);
                         }
+                        InputEvent::Paste(text) => {
+                            let _ = out_tx.send(ClientMsg::Paste { text });
+                        }
                         InputEvent::Resize => needs_draw = true,
                     }
                 }
@@ -257,7 +263,7 @@ struct TerminalGuard;
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(stdout(), LeaveAlternateScreen, Show);
+        let _ = execute!(stdout(), DisableBracketedPaste, LeaveAlternateScreen, Show);
     }
 }
 
@@ -282,6 +288,11 @@ fn spawn_input(tx: mpsc::UnboundedSender<InputEvent>, stop: Arc<AtomicBool>) {
                     alt: key.modifiers.contains(KeyModifiers::ALT),
                 };
                 if tx.send(InputEvent::Key(message)).is_err() {
+                    break;
+                }
+            }
+            Ok(Event::Paste(text)) => {
+                if tx.send(InputEvent::Paste(text)).is_err() {
                     break;
                 }
             }

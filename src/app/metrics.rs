@@ -23,31 +23,33 @@ impl App {
                 let mut last_proxy_error: Option<String> = None;
                 loop {
                     let mut interval = Duration::from_secs(1);
-                    match client.connections().await {
-                        Ok(snapshot) => {
-                            last_connection_error = None;
-                            if snapshot.total_connections == 0
-                                && !viewer_active.load(Ordering::Relaxed)
-                            {
-                                interval = IDLE_METRICS_INTERVAL;
+                    let proxies_due = Instant::now() >= next_proxies
+                        || proxies_refresh.swap(false, Ordering::Relaxed);
+                    if proxies_due {
+                        let (connections, proxies) =
+                            tokio::join!(client.connections(), client.proxies());
+                        match connections {
+                            Ok(snapshot) => {
+                                last_connection_error = None;
+                                if snapshot.total_connections == 0
+                                    && !viewer_active.load(Ordering::Relaxed)
+                                {
+                                    interval = IDLE_METRICS_INTERVAL;
+                                }
+                                if tx.send(AppEvent::Connections { epoch, snapshot }).is_err() {
+                                    break;
+                                }
                             }
-                            if tx.send(AppEvent::Connections { epoch, snapshot }).is_err() {
-                                break;
+                            Err(err) => {
+                                report_clash_error(
+                                    &tx,
+                                    clash_api_label,
+                                    &mut last_connection_error,
+                                    err,
+                                );
                             }
                         }
-                        Err(err) => {
-                            report_clash_error(
-                                &tx,
-                                clash_api_label,
-                                &mut last_connection_error,
-                                err,
-                            );
-                        }
-                    }
-                    if Instant::now() >= next_proxies
-                        || proxies_refresh.swap(false, Ordering::Relaxed)
-                    {
-                        match client.proxies().await {
+                        match proxies {
                             Ok(snapshot) => {
                                 last_proxy_error = None;
                                 if tx.send(AppEvent::Proxies { epoch, snapshot }).is_err() {
@@ -64,6 +66,28 @@ impl App {
                             }
                         }
                         next_proxies = Instant::now() + PROXIES_REFRESH_INTERVAL;
+                    } else {
+                        match client.connections().await {
+                            Ok(snapshot) => {
+                                last_connection_error = None;
+                                if snapshot.total_connections == 0
+                                    && !viewer_active.load(Ordering::Relaxed)
+                                {
+                                    interval = IDLE_METRICS_INTERVAL;
+                                }
+                                if tx.send(AppEvent::Connections { epoch, snapshot }).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                report_clash_error(
+                                    &tx,
+                                    clash_api_label,
+                                    &mut last_connection_error,
+                                    err,
+                                );
+                            }
+                        }
                     }
                     tokio::select! {
                         _ = tokio::time::sleep(interval) => {}

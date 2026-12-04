@@ -283,6 +283,24 @@ impl App {
             if reason == SubscriptionApplyReason::Idle {
                 self.notify(self.text().msg_subscription_applied_idle);
             }
+            return;
+        }
+        let temporarily_busy = self.proxy_runtime.restart_in_progress
+            || self.proxy_runtime.preflight_in_flight
+            || self.setup_busy()
+            || self
+                .subscription_state
+                .pending_restart_subscription
+                .is_some();
+        if temporarily_busy {
+            self.logger.app(
+                LogLevel::Debug,
+                format!(
+                    "subscription apply deferred ({}): {}",
+                    reason.label(),
+                    diff.detail()
+                ),
+            );
         } else {
             self.subscription_state.pending_refresh_apply = None;
             self.logger.app(
@@ -343,9 +361,10 @@ impl App {
             format!("subscription {id} changed: {}; restarting", diff.detail()),
         );
         if !self.auto_restart_after_change() {
+            self.subscription_state.pending_restart_subscription = Some(id);
             self.logger.app(
                 LogLevel::Info,
-                "subscription restart deferred until next start",
+                "subscription restart deferred until the proxy is free",
             );
         }
     }

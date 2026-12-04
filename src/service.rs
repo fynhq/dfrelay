@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -283,7 +284,7 @@ pub enum ServiceReport {
 enum ProbeState {
     Missing,
     Stopped { loaded: bool },
-    Running { loaded: bool, pid: Option<u32> },
+    Running { pid: Option<u32> },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -414,7 +415,7 @@ fn probe_launchd(identity: &ServiceIdentity) -> Result<ProbeState, ServiceError>
         let text = String::from_utf8_lossy(&output.stdout);
         let (running, pid) = parse_launchd_state(&text);
         return Ok(if running {
-            ProbeState::Running { loaded: true, pid }
+            ProbeState::Running { pid }
         } else {
             ProbeState::Stopped { loaded: true }
         });
@@ -628,7 +629,6 @@ fn probe_systemd(identity: &ServiceIdentity) -> Result<ProbeState, ServiceError>
     );
     if active {
         Ok(ProbeState::Running {
-            loaded: true,
             pid: main_pid.filter(|pid| *pid > 0),
         })
     } else {
@@ -713,14 +713,21 @@ fn run_output_with_timeout(command: &mut Command, timeout: Duration) -> Result<O
         .spawn()
         .map_err(|err| err.to_string())?;
     // Drain both pipes concurrently; a helper that fills the pipe buffer would
-    // otherwise block until the timeout kills it.
-    let stdout_reader = std::thread::spawn({
+    // otherwise block until the timeout kills it. Readers report through
+    // channels so a descendant holding a pipe cannot block the caller.
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let _stdout_reader = std::thread::spawn({
         let pipe = child.stdout.take();
-        move || read_pipe(pipe)
+        move || {
+            let _ = stdout_tx.send(read_pipe(pipe));
+        }
     });
-    let stderr_reader = std::thread::spawn({
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    let _stderr_reader = std::thread::spawn({
         let pipe = child.stderr.take();
-        move || read_pipe(pipe)
+        move || {
+            let _ = stderr_tx.send(read_pipe(pipe));
+        }
     });
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
@@ -745,8 +752,8 @@ fn run_output_with_timeout(command: &mut Command, timeout: Duration) -> Result<O
     // holding the pipe; do not block on the drain threads there.
     match status {
         Ok(status) => {
-            let stdout = stdout_reader.join().unwrap_or_default();
-            let stderr = stderr_reader.join().unwrap_or_default();
+            let stdout = recv_pipe_output(&stdout_rx, deadline, timeout)?;
+            let stderr = recv_pipe_output(&stderr_rx, deadline, timeout)?;
             Ok(Output {
                 status,
                 stdout,
@@ -755,6 +762,21 @@ fn run_output_with_timeout(command: &mut Command, timeout: Duration) -> Result<O
         }
         Err(err) => Err(err),
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn recv_pipe_output<T>(
+    receiver: &mpsc::Receiver<T>,
+    deadline: std::time::Instant,
+    timeout: Duration,
+) -> Result<T, String> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    receiver.recv_timeout(remaining).map_err(|_| {
+        format!(
+            "timed out waiting for command output after {}s",
+            timeout.as_secs()
+        )
+    })
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
@@ -836,6 +858,17 @@ mod tests {
         let output = run_output_with_timeout(&mut command, Duration::from_secs(2)).unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, b"ready");
+    }
+
+    #[test]
+    fn service_command_does_not_wait_for_a_descendant_holding_pipes() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 1 & exit 0"]);
+        let started = std::time::Instant::now();
+        let err = run_output_with_timeout(&mut command, Duration::from_millis(200))
+            .expect_err("descendant-held pipe must time out");
+        assert!(err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
@@ -954,20 +987,14 @@ mod tests {
     #[test]
     fn expected_pid_must_match() {
         assert!(verify_expected_pid(
-            ProbeState::Running {
-                loaded: true,
-                pid: Some(42)
-            },
+            ProbeState::Running { pid: Some(42) },
             ServiceAction::Stop,
             Some(42)
         )
         .is_ok());
         assert!(matches!(
             verify_expected_pid(
-                ProbeState::Running {
-                    loaded: true,
-                    pid: Some(41)
-                },
+                ProbeState::Running { pid: Some(41) },
                 ServiceAction::Stop,
                 Some(42)
             ),

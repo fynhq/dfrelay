@@ -260,6 +260,9 @@ impl App {
                 self.logger.app(LogLevel::Warn, message);
                 self.notify(self.text().msg_preflight_failed);
                 self.ui_state.confirm = ConfirmAction::None;
+                if self.proxy_runtime.status == ProxyStatus::Running {
+                    self.note_subscription_apply();
+                }
             }
         }
     }

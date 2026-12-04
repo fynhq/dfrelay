@@ -1700,6 +1700,7 @@ async fn dashboard_scroll_clamps_to_viewport() {
 #[tokio::test]
 async fn view_roundtrips_through_json() {
     let (mut app, _dir) = test_app().await;
+    app.ui_state.page = Page::Nodes;
     app.metrics_state.node_delays.insert("n1".to_string(), 42);
     app.metrics_state.delay_testing.insert("n2".to_string());
     let encoded = serde_json::to_string(&app.view()).unwrap();
@@ -2151,12 +2152,208 @@ async fn connections_cursor_follows_id_and_disappears_with_the_connection() {
 async fn auto_selection_commits_preferred_state_only_after_success() {
     let (mut app, _dir) = test_app().await;
     app.selection_state.preferred_node = Some("manual".to_string());
-    app.handle_event(AppEvent::AutoSelected).await;
+    let generation = app
+        .selection_state
+        .selection_generation
+        .load(Ordering::Relaxed);
+    app.handle_event(AppEvent::AutoSelected { generation })
+        .await;
     assert!(app.selection_state.preferred_node.is_none());
     assert_eq!(
         app.health.pending_switch_reason.as_ref().map(|item| item.0),
         Some("manual")
     );
+}
+
+#[tokio::test]
+async fn selector_updates_are_serialized_and_stale_requests_are_dropped() {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn read_body(socket: &mut tokio::net::TcpStream) -> String {
+        let mut data = Vec::new();
+        let header_end = loop {
+            let mut buffer = [0u8; 1024];
+            let read = socket.read(&mut buffer).await.unwrap();
+            if read == 0 {
+                return String::new();
+            }
+            data.extend_from_slice(&buffer[..read]);
+            if let Some(position) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position;
+            }
+        };
+        let header = String::from_utf8_lossy(&data[..header_end]).to_ascii_lowercase();
+        let content_length = header
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let body_start = header_end + 4;
+        while data.len() < body_start + content_length {
+            let mut buffer = [0u8; 1024];
+            let read = socket.read(&mut buffer).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            data.extend_from_slice(&buffer[..read]);
+        }
+        String::from_utf8_lossy(&data[body_start..body_start + content_length]).to_string()
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let (seen_task, max_task, in_flight_task) =
+        (seen.clone(), max_in_flight.clone(), in_flight.clone());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let seen = seen_task.clone();
+            let max_in_flight = max_task.clone();
+            let in_flight = in_flight_task.clone();
+            tokio::spawn(async move {
+                let current = in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+                max_in_flight.fetch_max(current, Ordering::Relaxed);
+                let body = read_body(&mut socket).await;
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if let Some(name) = value.get("name").and_then(serde_json::Value::as_str) {
+                        seen.lock().await.push(name.to_string());
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                in_flight.fetch_sub(1, Ordering::Relaxed);
+                let _ = socket
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+
+    let token = Arc::new(AtomicU64::new(2));
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    let (old_token, old_lock) = (token.clone(), lock.clone());
+    let old = tokio::spawn(async move {
+        select_with_generation(
+            ClashClient::new(port, "secret"),
+            "old",
+            &old_token,
+            &old_lock,
+            1,
+            0,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let (new_token, new_lock) = (token.clone(), lock.clone());
+    let new = tokio::spawn(async move {
+        select_with_generation(
+            ClashClient::new(port, "secret"),
+            "new",
+            &new_token,
+            &new_lock,
+            2,
+            0,
+        )
+        .await
+    });
+
+    assert!(old.await.unwrap().is_none());
+    assert!(matches!(new.await.unwrap(), Some(Ok(()))));
+    assert_eq!(max_in_flight.load(Ordering::Relaxed), 1);
+    assert_eq!(seen.lock().await.last().map(String::as_str), Some("new"));
+}
+
+#[tokio::test]
+async fn pasted_text_is_inserted_into_the_active_form_and_sanitized() {
+    let (mut app, _dir) = test_app().await;
+    app.ui_state.overlay = Some(Overlay::Edit(EditForm::Subscription(
+        SubscriptionForm::new(),
+    )));
+    if let Some(form) = app.subscription_form_mut() {
+        form.focus = 1;
+    }
+
+    app.handle_event(AppEvent::Paste(
+        "https://example.com/sub?id=1\n\u{202e}extra".to_string(),
+    ))
+    .await;
+
+    let url = &app
+        .subscription_form()
+        .expect("subscription form")
+        .url
+        .value;
+    assert_eq!(url, "https://example.com/sub?id=1 extra");
+}
+
+#[tokio::test]
+async fn stale_selection_completions_do_not_change_preferred_node() {
+    let (mut app, _dir) = test_app().await;
+    let generation = app
+        .selection_state
+        .selection_generation
+        .load(Ordering::Relaxed);
+    app.selection_state.preferred_node = Some("manual".to_string());
+    app.handle_event(AppEvent::NodeSelected {
+        tag: "stale".to_string(),
+        generation: generation.wrapping_sub(1),
+    })
+    .await;
+    assert_eq!(
+        app.selection_state.preferred_node.as_deref(),
+        Some("manual")
+    );
+
+    app.handle_event(AppEvent::AutoSelected {
+        generation: generation.wrapping_sub(1),
+    })
+    .await;
+    assert_eq!(
+        app.selection_state.preferred_node.as_deref(),
+        Some("manual")
+    );
+}
+
+#[tokio::test]
+async fn invalidating_health_tasks_aborts_the_recovery_task() {
+    let (mut app, _dir) = test_app().await;
+    let finished = Arc::new(AtomicBool::new(false));
+    let finished_task = finished.clone();
+    app.health.recovery_task = Some(tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        finished_task.store(true, Ordering::Relaxed);
+    }));
+    app.health.recovery_in_flight = true;
+
+    app.invalidate_health_tasks();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    assert!(!finished.load(Ordering::Relaxed));
+    assert!(app.health.recovery_task.is_none());
+    assert!(!app.health.recovery_in_flight);
+}
+
+#[tokio::test]
+async fn preflight_failure_restores_a_pending_subscription_apply() {
+    let (mut app, _dir) = test_app().await;
+    app.metrics_state.nodes = vec![tagged_node("A", "n1"), tagged_node("B", "n2")];
+    set_runtime_topology(&mut app, &["n1"], &["n1"]);
+    app.proxy_runtime.status = ProxyStatus::Running;
+    app.note_subscription_apply();
+    assert!(app.subscription_state.pending_refresh_apply.is_some());
+    app.subscription_state.pending_refresh_apply = None;
+
+    let plan = app.current_start_plan();
+    app.finish_restart_after_preflight(plan, Err("check failed".to_string()));
+
+    assert!(app.subscription_state.pending_refresh_apply.is_some());
+    assert!(!app.proxy_runtime.restart_in_progress);
 }
 
 #[tokio::test]

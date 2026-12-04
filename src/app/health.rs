@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 #[derive(Debug, Default)]
 pub(super) struct HealthState {
     pub(super) failures: u32,
+    pub(super) recovery_task: Option<JoinHandle<()>>,
     pub(super) failure_tag: Option<String>,
     pub(super) probe_in_flight: bool,
     pub(super) fast_probe_pending: bool,
@@ -162,6 +163,9 @@ impl App {
 
     pub(super) fn invalidate_health_tasks(&mut self) {
         self.health.generation = self.health.generation.wrapping_add(1);
+        if let Some(task) = self.health.recovery_task.take() {
+            task.abort();
+        }
         self.health.probe_in_flight = false;
         self.health.fast_probe_pending = false;
         self.health.recovery_in_flight = false;
@@ -271,25 +275,39 @@ impl App {
         let client = ClashClient::new(proxy.clash.port, proxy.clash.secret.clone());
         let targets = self.probe_targets();
         let tx = self.events_tx.clone();
+        let logger = self.logger.clone();
         let generation = self.health.generation;
         let epoch = self.proxy_runtime.epoch;
         self.health.recovery_in_flight = true;
         self.notify(self.text().msg_health_recovering);
-        self.spawn_guarded(BackgroundTask::Recovery, async move {
+        let task = self.spawn_guarded_handle(BackgroundTask::Recovery, async move {
+            let started = Instant::now();
             let mut healthy = Vec::new();
             let mut had_node_failure = false;
             for chunk in candidates.chunks(DELAY_TEST_CONCURRENCY) {
+                if started.elapsed() >= RECOVERY_TOTAL_TIMEOUT {
+                    logger.app(
+                        LogLevel::Warn,
+                        "health failover probe deadline reached; using results collected so far",
+                    );
+                    break;
+                }
                 let mut tasks = JoinSet::new();
                 for tag in chunk.iter().cloned() {
                     let client = client.clone();
                     let targets = targets.clone();
                     tasks.spawn(async move {
-                        let (delay, failed) =
-                            match probe_node_outcome(&client, &tag, &targets).await {
-                                HealthOutcome::Healthy(delay) => (Some(delay), false),
-                                HealthOutcome::Failed => (None, true),
-                                HealthOutcome::Unavailable => (None, false),
-                            };
+                        let outcome = tokio::time::timeout(
+                            RECOVERY_NODE_TIMEOUT,
+                            probe_node_outcome(&client, &tag, &targets),
+                        )
+                        .await
+                        .unwrap_or(HealthOutcome::Unavailable);
+                        let (delay, failed) = match outcome {
+                            HealthOutcome::Healthy(delay) => (Some(delay), false),
+                            HealthOutcome::Failed => (None, true),
+                            HealthOutcome::Unavailable => (None, false),
+                        };
                         (tag, delay, failed)
                     });
                 }
@@ -320,6 +338,7 @@ impl App {
                 had_node_failure,
             });
         });
+        self.health.recovery_task = Some(task);
     }
 
     pub(super) fn set_switch_reason(&mut self, reason: &'static str) {

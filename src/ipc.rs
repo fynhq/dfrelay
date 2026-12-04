@@ -20,13 +20,14 @@ use crate::app::{AppEvent, BackgroundTask};
 use crate::view::{DaemonStatus, View};
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(120);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_LINE_BYTES: usize = 1024 * 1024;
+const MAX_PASTE_BYTES: usize = 64 * 1024;
 const MAX_INBOUND_MESSAGES_PER_SECOND: usize = 120;
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -128,6 +129,9 @@ pub enum ClientMsg {
         code: InputCode,
         ctrl: bool,
         alt: bool,
+    },
+    Paste {
+        text: String,
     },
     HelpViewport {
         max_scroll: u16,
@@ -388,6 +392,9 @@ async fn handle_client(
             ClientMsg::Hello { .. } => {}
             ClientMsg::Key { code, ctrl, alt } if viewer => {
                 let _ = events_tx.send(AppEvent::Key(code.to_key_event(ctrl, alt)));
+            }
+            ClientMsg::Paste { text } if viewer && text.len() <= MAX_PASTE_BYTES => {
+                let _ = events_tx.send(AppEvent::Paste(text));
             }
             ClientMsg::HelpViewport { max_scroll } if viewer => {
                 let _ = events_tx.send(AppEvent::HelpViewport(max_scroll as usize));
@@ -801,6 +808,19 @@ mod tests {
             }
             _ => panic!("expected hello"),
         }
+    }
+
+    #[test]
+    fn paste_message_serializes() {
+        let message = ClientMsg::Paste {
+            text: "https://example.com/sub?id=1".to_string(),
+        };
+        let line = serde_json::to_string(&message).unwrap();
+        let parsed: ClientMsg = serde_json::from_str(&line).unwrap();
+        assert!(matches!(
+            parsed,
+            ClientMsg::Paste { text } if text == "https://example.com/sub?id=1"
+        ));
     }
 
     #[test]
@@ -1222,8 +1242,8 @@ mod tests {
 
     #[test]
     fn incompatible_error_labels_daemon_and_client_versions() {
-        let message = incompatible_error(7, 3).to_string();
+        let message = incompatible_error(7, 4).to_string();
         assert!(message.contains("daemon protocol 7"), "{message}");
-        assert!(message.contains("client protocol 3"), "{message}");
+        assert!(message.contains("client protocol 4"), "{message}");
     }
 }

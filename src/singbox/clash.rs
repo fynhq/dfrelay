@@ -1,10 +1,11 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::time::Duration;
 
 use jiff::Timestamp;
 use reqwest::Client;
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeOwned, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::tags;
 
@@ -202,29 +203,67 @@ fn ensure_success(response: &reqwest::Response) -> Result<(), ClashError> {
     }
 }
 
+#[derive(Debug, Default)]
+struct CappedConnections {
+    rows: Vec<RawConnection>,
+    total: usize,
+}
+
+fn deserialize_capped_connections<'de, D>(deserializer: D) -> Result<CappedConnections, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct CappedConnectionsVisitor;
+
+    impl<'de> Visitor<'de> for CappedConnectionsVisitor {
+        type Value = CappedConnections;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a list of connections")
+        }
+
+        fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let capacity = sequence.size_hint().unwrap_or(0).min(MAX_CONNECTION_ROWS);
+            let mut rows = Vec::with_capacity(capacity);
+            let mut total = 0usize;
+            while let Some(connection) = sequence.next_element::<RawConnection>()? {
+                if rows.len() < MAX_CONNECTION_ROWS {
+                    rows.push(connection);
+                }
+                total += 1;
+            }
+            Ok(CappedConnections { rows, total })
+        }
+    }
+
+    deserializer.deserialize_seq(CappedConnectionsVisitor)
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct ConnectionsResponse {
     #[serde(rename = "uploadTotal", default)]
     upload_total: u64,
     #[serde(rename = "downloadTotal", default)]
     download_total: u64,
-    #[serde(default)]
-    connections: Vec<RawConnection>,
+    #[serde(default, deserialize_with = "deserialize_capped_connections")]
+    connections: CappedConnections,
 }
 
 impl ConnectionsResponse {
     fn into_snapshot(self) -> ConnectionsSnapshot {
-        let total_connections = self.connections.len();
         ConnectionsSnapshot {
             upload_total: self.upload_total,
             download_total: self.download_total,
             connections: self
                 .connections
+                .rows
                 .into_iter()
-                .take(MAX_CONNECTION_ROWS)
                 .map(RawConnection::into_info)
                 .collect(),
-            total_connections,
+            total_connections: self.connections.total,
         }
     }
 }

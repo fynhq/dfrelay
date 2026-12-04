@@ -102,7 +102,7 @@ pub struct LineInput {
 
 impl LineInput {
     pub fn new(value: impl Into<String>) -> Self {
-        let value = value.into();
+        let value = crate::text::sanitize_display(&value.into());
         let cursor = value.chars().count();
         Self { value, cursor }
     }
@@ -116,9 +116,23 @@ impl LineInput {
     }
 
     pub fn insert(&mut self, ch: char) {
+        if !crate::text::is_safe_input_char(ch) {
+            return;
+        }
         let index = self.byte_index(self.cursor);
         self.value.insert(index, ch);
         self.cursor += 1;
+    }
+
+    pub fn insert_text(&mut self, text: &str) -> bool {
+        let text = crate::text::sanitize_display(text);
+        if text.is_empty() {
+            return false;
+        }
+        let index = self.byte_index(self.cursor);
+        self.value.insert_str(index, &text);
+        self.cursor += text.chars().count();
+        true
     }
 
     pub fn backspace(&mut self) {
@@ -440,5 +454,35 @@ impl Overlay {
             Self::LogDetail { line, scroll } => Some((line, *scroll)),
             Self::Edit(_) | Self::Setup { .. } => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_input_rejects_control_and_bidi_characters() {
+        let mut input = LineInput::new("https://example.com/");
+        input.insert('\u{202E}');
+        input.insert('\u{001b}');
+        input.insert('a');
+        assert_eq!(input.value, "https://example.com/a");
+    }
+
+    #[test]
+    fn line_input_paste_is_sanitized_and_inserted_at_the_cursor() {
+        let mut input = LineInput::new("ab");
+        input.left();
+        assert!(input.insert_text("X\n\u{202E}Y"));
+        assert_eq!(input.value, "aX Yb");
+        assert_eq!(input.cursor, 4);
+    }
+
+    #[test]
+    fn line_input_new_sanitizes_existing_values() {
+        let input = LineInput::new("a\u{202E}b\nc");
+        assert_eq!(input.value, "ab c");
+        assert_eq!(input.cursor, 4);
     }
 }

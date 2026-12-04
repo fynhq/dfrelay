@@ -68,6 +68,8 @@ const HEALTH_IDLE_PROBE_INTERVAL: Duration = Duration::from_secs(120);
 const HEALTH_FAST_PROBE_GAP: Duration = Duration::from_secs(1);
 const HEALTH_PROBE_STALE: Duration = Duration::from_secs(5);
 const PROXIES_STALE: Duration = Duration::from_secs(10);
+const RECOVERY_NODE_TIMEOUT: Duration = Duration::from_secs(12);
+const RECOVERY_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const HEALTH_FAILURE_THRESHOLD: u32 = 3;
 const HEALTH_RECOVERY_COOLDOWN: Duration = Duration::from_secs(120);
@@ -222,10 +224,12 @@ async fn select_with_generation(
     client: ClashClient,
     target: &str,
     token: &Arc<AtomicU64>,
+    lock: &Arc<tokio::sync::Mutex<()>>,
     generation: u64,
     retries: u32,
 ) -> Option<Result<(), ClashError>> {
     for attempt in 0..=retries {
+        let guard = lock.lock().await;
         if token.load(Ordering::Relaxed) != generation {
             return None;
         }
@@ -234,6 +238,7 @@ async fn select_with_generation(
                 return (token.load(Ordering::Relaxed) == generation).then_some(Ok(()));
             }
             Err(_) if attempt < retries => {
+                drop(guard);
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             Err(err) => {
@@ -267,6 +272,7 @@ pub enum BackgroundTask {
 
 pub enum AppEvent {
     Key(KeyEvent),
+    Paste(String),
     BackgroundPanic {
         task: BackgroundTask,
         message: String,
@@ -334,8 +340,13 @@ pub enum AppEvent {
     NodeDelaySweepDone {
         epoch: u64,
     },
-    NodeSelected(String),
-    AutoSelected,
+    NodeSelected {
+        tag: String,
+        generation: u64,
+    },
+    AutoSelected {
+        generation: u64,
+    },
     SelectionApplied,
     DashboardViewport(usize),
     HelpViewport(usize),
@@ -708,6 +719,9 @@ impl App {
             AppEvent::Key(key) => {
                 self.handle_key(key);
                 self.remember_cursor();
+            }
+            AppEvent::Paste(text) => {
+                self.handle_paste(text);
             }
             AppEvent::BackgroundPanic { task, message } => {
                 self.on_background_panic(task, message);
@@ -1211,6 +1225,7 @@ impl App {
                 healthy,
                 had_node_failure,
             } => {
+                self.health.recovery_task = None;
                 if epoch != self.proxy_runtime.epoch || generation != self.health.generation {
                     return;
                 }
@@ -1256,8 +1271,9 @@ impl App {
                     .selection_generation
                     .load(Ordering::Relaxed);
                 let token = self.selection_state.selection_generation.clone();
+                let lock = self.selection_state.selection_lock.clone();
                 self.spawn_guarded(BackgroundTask::Selection, async move {
-                    match select_with_generation(client, &tag, &token, generation, 0).await {
+                    match select_with_generation(client, &tag, &token, &lock, generation, 0).await {
                         Some(Ok(())) => {
                             let _ = tx.send(AppEvent::RecoveryApplied {
                                 epoch,
@@ -1384,7 +1400,15 @@ impl App {
                 }
                 self.record_delay_measurement(tag, delay, failed);
             }
-            AppEvent::NodeSelected(tag) => {
+            AppEvent::NodeSelected { tag, generation } => {
+                if generation
+                    != self
+                        .selection_state
+                        .selection_generation
+                        .load(Ordering::Relaxed)
+                {
+                    return;
+                }
                 if self.metrics_state.nodes.iter().any(|node| node.tag == tag) {
                     if self.metrics_state.metrics.selection.selected.as_deref()
                         != Some(tag.as_str())
@@ -1394,7 +1418,15 @@ impl App {
                     self.selection_state.preferred_node = Some(tag);
                 }
             }
-            AppEvent::AutoSelected => {
+            AppEvent::AutoSelected { generation } => {
+                if generation
+                    != self
+                        .selection_state
+                        .selection_generation
+                        .load(Ordering::Relaxed)
+                {
+                    return;
+                }
                 self.selection_state.preferred_node = None;
                 self.selection_state.pending_selection = None;
                 self.set_switch_reason("manual");
@@ -1643,7 +1675,10 @@ impl App {
             BackgroundTask::ProxyIps => self.metrics_state.proxy_ips_in_flight = false,
             BackgroundTask::DelaySweep => self.metrics_state.delay_sweep_running = false,
             BackgroundTask::HealthProbe => self.health.probe_in_flight = false,
-            BackgroundTask::Recovery => self.health.recovery_in_flight = false,
+            BackgroundTask::Recovery => {
+                self.health.recovery_task = None;
+                self.health.recovery_in_flight = false;
+            }
             BackgroundTask::BinaryDownload => self.binary_state.setup.downloading = false,
             BackgroundTask::BinaryInstall => {
                 self.binary_state.install_in_flight = false;

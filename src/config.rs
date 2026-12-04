@@ -176,11 +176,13 @@ impl Config {
         self.github_mirrors = self
             .github_mirrors
             .iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| s.starts_with("https://"))
+            .filter_map(|mirror| normalize_mirror_url(mirror))
             .collect();
         if self.github_mirrors.len() != before_mirrors {
-            warnings.push("GitHub mirrors must use https; invalid entries removed".to_string());
+            warnings.push(
+                "GitHub mirrors must be https URLs without credentials, query, or fragment; invalid entries removed"
+                    .to_string(),
+            );
         }
         if !is_http_url(&self.proxy_ip_v4_url) {
             self.proxy_ip_v4_url = DEFAULT_PROXY_IP_V4_URL.to_string();
@@ -259,6 +261,21 @@ fn default_true() -> bool {
 
 fn is_http_url(value: &str) -> bool {
     value.starts_with("http://") || value.starts_with("https://")
+}
+
+fn normalize_mirror_url(value: &str) -> Option<String> {
+    let value = value.trim();
+    let parsed = url::Url::parse(value).ok()?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    Some(value.to_string())
 }
 
 fn default_mirrors() -> Vec<String> {
@@ -553,7 +570,13 @@ mod tests {
         config.test_interval = "3x".into();
         config.idle_timeout = "".into();
         config.keywords_include = vec![" 香港 ".into(), "".into(), "香港".into()];
-        config.github_mirrors = vec!["http://bad".into(), "https://ok/".into()];
+        config.github_mirrors = vec![
+            "http://bad".into(),
+            "https://ok/".into(),
+            "https://user:token@bad/".into(),
+            "https://bad/?token=secret".into(),
+            "https://bad/#fragment".into(),
+        ];
         config.proxy_ip_v4_url = "ftp://bad".into();
         config.dns_servers = vec![
             "1.1.1.1".into(),
@@ -572,6 +595,23 @@ mod tests {
         assert_eq!(config.proxy_ip_v4_url, DEFAULT_PROXY_IP_V4_URL);
         assert_eq!(config.proxy_ip_v6_url, DEFAULT_PROXY_IP_V6_URL);
         assert_eq!(config.dns_servers, vec!["1.1.1.1", "8.8.8.8"]);
+    }
+
+    #[test]
+    fn mirrors_reject_embedded_secrets_and_non_https_urls() {
+        assert_eq!(
+            normalize_mirror_url(" https://gh.example.com/ "),
+            Some("https://gh.example.com/".to_string())
+        );
+        for value in [
+            "http://gh.example.com/",
+            "https://user:token@gh.example.com/",
+            "https://gh.example.com/?token=secret",
+            "https://gh.example.com/#fragment",
+            "not a url",
+        ] {
+            assert_eq!(normalize_mirror_url(value), None, "{value}");
+        }
     }
 
     #[test]

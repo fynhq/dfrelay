@@ -192,8 +192,17 @@ impl BinaryManager {
         // RELIABILITY: the cached update state can be stale; re-check against the release
         // we actually resolved so the same version is not reinstalled or downgraded.
         let current = if let Some(binary) = self.locate() {
-            match self.metadata().map(|metadata| metadata.version) {
-                Some(version) => Some(version),
+            match self.metadata() {
+                Some(metadata) if metadata_matches_binary(&metadata, &binary) => {
+                    Some(metadata.version)
+                }
+                Some(_) => {
+                    logger.app(
+                        LogLevel::Warn,
+                        "sing-box metadata does not match the installed binary; using detected version",
+                    );
+                    self.version(&binary).await.ok()
+                }
                 None => self.version(&binary).await.ok(),
             }
         } else {
@@ -211,7 +220,13 @@ impl BinaryManager {
         let attempts = download_attempts(&clients, &config.github_mirrors, &asset.url);
 
         for (kind, client, url) in attempts {
-            logger.app(LogLevel::Info, format!("download attempt {kind}: {url}"));
+            logger.app(
+                LogLevel::Info,
+                format!(
+                    "download attempt {kind}: {}",
+                    crate::subscription::redact_url(&url)
+                ),
+            );
             match self
                 .attempt_install(client, &url, &digest, &asset, logger)
                 .await
@@ -619,7 +634,11 @@ impl BinaryManager {
         } else if !previous.is_file() {
             let _ = fs::rename(&staging, previous);
         } else {
-            let _ = fs::remove_file(&staging);
+            let recovered = self.paths.bin_dir.join("sing-box.recovered");
+            if fs::rename(&staging, &recovered).is_err() {
+                let _ = fs::remove_file(&recovered);
+                let _ = fs::rename(&staging, &recovered);
+            }
         }
     }
 
@@ -920,6 +939,10 @@ fn normalize_proxy_url(value: &str) -> String {
     }
 }
 
+fn network_error(err: reqwest::Error) -> BinaryError {
+    BinaryError::Network(err.without_url().to_string())
+}
+
 fn download_client() -> Result<Client, BinaryError> {
     Client::builder()
         .no_proxy()
@@ -927,18 +950,18 @@ fn download_client() -> Result<Client, BinaryError> {
         .timeout(Duration::from_secs(60))
         .user_agent(format!("DFRelay/{}", crate::version::BASE))
         .build()
-        .map_err(|err| BinaryError::Network(err.to_string()))
+        .map_err(network_error)
 }
 
 fn proxy_client(url: &str) -> Result<Client, BinaryError> {
-    let proxy = Proxy::all(url).map_err(|err| BinaryError::Network(err.to_string()))?;
+    let proxy = Proxy::all(url).map_err(network_error)?;
     Client::builder()
         .proxy(proxy)
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
         .user_agent(format!("DFRelay/{}", crate::version::BASE))
         .build()
-        .map_err(|err| BinaryError::Network(err.to_string()))
+        .map_err(network_error)
 }
 
 async fn resolve_latest_release(
@@ -981,11 +1004,7 @@ async fn resolve_latest_release(
 }
 
 async fn fetch_latest_release(client: &Client, api: &str) -> Result<ReleaseAsset, BinaryError> {
-    let response = client
-        .get(api)
-        .send()
-        .await
-        .map_err(|err| BinaryError::Network(err.to_string()))?;
+    let response = client.get(api).send().await.map_err(network_error)?;
     let status = response.status();
     if !status.is_success() {
         return Err(BinaryError::Http(status.as_u16()));
@@ -1059,11 +1078,7 @@ async fn download_and_verify(
     expected_digest: &str,
     dir: &Path,
 ) -> Result<TempAsset, BinaryError> {
-    let mut response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|err| BinaryError::Network(err.to_string()))?;
+    let mut response = client.get(url).send().await.map_err(network_error)?;
     let status = response.status();
     if !status.is_success() {
         return Err(BinaryError::Http(status.as_u16()));
@@ -1077,11 +1092,7 @@ async fn download_and_verify(
     let mut writer = BufWriter::new(file);
     let mut context = ring::digest::Context::new(&ring::digest::SHA256);
     let mut total = 0usize;
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|err| BinaryError::Network(err.to_string()))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(network_error)? {
         if total.saturating_add(chunk.len()) > MAX_ASSET_BYTES {
             return Err(BinaryError::Archive("asset is too large".to_string()));
         }
@@ -1148,6 +1159,12 @@ fn extract_zip_to<R: Read + io::Seek, W: Write>(
             "sing-box not found in archive".to_string(),
         ))
     }
+}
+
+fn metadata_matches_binary(metadata: &BinaryMetadata, binary: &Path) -> bool {
+    metadata.sha256.as_deref().is_some_and(|expected| {
+        sha256_file(binary).is_ok_and(|actual| actual.eq_ignore_ascii_case(expected))
+    })
 }
 
 fn sha256_file(path: &Path) -> io::Result<String> {
@@ -1309,6 +1326,25 @@ mod tests {
             mirror_url("https://gh-proxy.com", "https://github.com/x/y"),
             "https://gh-proxy.com/https://github.com/x/y"
         );
+    }
+
+    #[test]
+    fn metadata_matches_binary_only_with_a_matching_digest() {
+        let dir = TempDir::new().unwrap();
+        let binary = dir.path().join("sing-box");
+        fs::write(&binary, b"binary").unwrap();
+        let mut metadata = BinaryMetadata {
+            version: "1.14.4".to_string(),
+            source: "test".to_string(),
+            sha256: Some(sha256_hex(b"binary")),
+            installed_at: String::new(),
+            verified: true,
+        };
+        assert!(metadata_matches_binary(&metadata, &binary));
+        metadata.sha256 = Some(sha256_hex(b"other"));
+        assert!(!metadata_matches_binary(&metadata, &binary));
+        metadata.sha256 = None;
+        assert!(!metadata_matches_binary(&metadata, &binary));
     }
 
     #[test]
@@ -1544,6 +1580,27 @@ mod tests {
         manager.recover_install();
         assert_eq!(manager.locate(), Some(paths.binary()));
         assert_eq!(fs::read(paths.binary()).unwrap(), b"v1");
+    }
+
+    #[test]
+    fn recover_install_preserves_an_unidentified_swap_file() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure().unwrap();
+        fs::write(paths.binary(), b"current").unwrap();
+        fs::write(paths.previous_binary(), b"previous").unwrap();
+        fs::write(paths.bin_dir.join("sing-box.swap"), b"unidentified").unwrap();
+        let manager = BinaryManager::new(paths.clone());
+
+        manager.recover_install();
+
+        assert_eq!(fs::read(paths.binary()).unwrap(), b"current");
+        assert_eq!(fs::read(paths.previous_binary()).unwrap(), b"previous");
+        assert_eq!(
+            fs::read(paths.bin_dir.join("sing-box.recovered")).unwrap(),
+            b"unidentified"
+        );
+        assert!(!paths.bin_dir.join("sing-box.swap").exists());
     }
 
     #[test]

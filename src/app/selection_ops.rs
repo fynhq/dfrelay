@@ -17,17 +17,22 @@ impl App {
             .selection_generation
             .load(Ordering::Relaxed);
         let token = self.selection_state.selection_generation.clone();
+        let lock = self.selection_state.selection_lock.clone();
         let tx = self.events_tx.clone();
         self.spawn_guarded(BackgroundTask::Selection, async move {
             let retries = if retry { 19 } else { 0 };
-            match select_with_generation(client, &target, &token, generation, retries).await {
+            match select_with_generation(client, &target, &token, &lock, generation, retries).await
+            {
                 Some(Ok(())) => {
                     match notice {
                         Some(SelectionNotice::Node) => {
-                            let _ = tx.send(AppEvent::NodeSelected(target));
+                            let _ = tx.send(AppEvent::NodeSelected {
+                                tag: target,
+                                generation,
+                            });
                         }
                         Some(SelectionNotice::Auto) => {
-                            let _ = tx.send(AppEvent::AutoSelected);
+                            let _ = tx.send(AppEvent::AutoSelected { generation });
                         }
                         None => {}
                     }
@@ -72,7 +77,7 @@ impl App {
             && !self.proxy_runtime.topology.contains(&node.tag)
         {
             self.selection_state.preferred_node = Some(node.tag.clone());
-            self.selection_state.pending_selection = None;
+            self.selection_state.pending_selection = Some(PendingSelection::Node(node.tag.clone()));
             let restarting = self.auto_restart_after_change();
             self.notify(if restarting {
                 self.text().msg_node_switching
@@ -169,6 +174,18 @@ impl App {
             self.ui_state.last_error = Some(self.text().no_matching_nodes.to_string());
             return;
         };
+        if target != tags::AUTO && !self.proxy_runtime.topology.contains(&target) {
+            self.selection_state.preferred_node = None;
+            self.selection_state.pending_selection = Some(PendingSelection::Auto);
+            if self.auto_restart_after_change() {
+                self.notify(self.text().msg_auto_restarting);
+            } else {
+                self.selection_state.pending_selection = None;
+                self.ui_state.last_error = Some(self.text().msg_node_not_in_runtime.to_string());
+                self.notify(self.text().msg_node_not_in_runtime);
+            }
+            return;
+        }
         if target == tags::AUTO && !self.proxy_runtime.topology.has_auto_group() {
             self.selection_state.preferred_node = None;
             self.selection_state.pending_selection = Some(PendingSelection::Auto);

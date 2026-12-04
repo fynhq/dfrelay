@@ -5,6 +5,41 @@ use ring::rand::SecureRandom;
 use std::time::{Duration, Instant};
 
 impl App {
+    pub(super) fn handle_paste(&mut self, text: String) {
+        if self.proxy_runtime.restart_in_progress
+            || self.binary_state.setup.pending_install.is_some()
+            || self.ui_state.confirm != ConfirmAction::None
+        {
+            return;
+        }
+        let Some(form) = self.edit_form_mut() else {
+            return;
+        };
+        match form {
+            EditForm::Subscription(form) => {
+                let focus = form.focus;
+                let input = match focus {
+                    0 => &mut form.name,
+                    1 => &mut form.url,
+                    _ => return,
+                };
+                if input.insert_text(&text) {
+                    form.error = None;
+                }
+            }
+            EditForm::Keyword(form) => {
+                if form.value.insert_text(&text) {
+                    form.error = None;
+                }
+            }
+            EditForm::Settings(form) => {
+                if form.active_input_mut().insert_text(&text) {
+                    form.error = None;
+                }
+            }
+        }
+    }
+
     pub(super) fn handle_key(&mut self, key: KeyEvent) {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             if self.ui_state.overlay.is_some() {

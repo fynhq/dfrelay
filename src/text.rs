@@ -11,6 +11,10 @@ pub fn sanitize_display(input: &str) -> String {
     out
 }
 
+pub(crate) fn is_safe_input_char(ch: char) -> bool {
+    !ch.is_control() && !is_unsafe_format_char(ch)
+}
+
 pub fn sanitize_owned(input: String) -> String {
     if input
         .chars()

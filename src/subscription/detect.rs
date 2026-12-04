@@ -280,7 +280,107 @@ fn validate_sing_box_node(
         "http" | "socks" | "hysteria" | "tor" => {}
         other => return Err(format!("unsupported protocol: {other}")),
     }
+    validate_nested_fields(object, kind)?;
     Ok(())
+}
+
+fn validate_nested_fields(
+    object: &serde_json::Map<String, Value>,
+    kind: &str,
+) -> Result<(), String> {
+    if let Some(tls) = object.get("tls") {
+        let tls = tls
+            .as_object()
+            .ok_or_else(|| format!("{kind} tls must be an object"))?;
+        if let Some(server_name) = tls.get("server_name") {
+            require_non_empty_string(server_name, kind, "tls.server_name")?;
+        }
+        if let Some(alpn) = tls.get("alpn") {
+            let alpn = alpn
+                .as_array()
+                .ok_or_else(|| format!("{kind} tls.alpn must be an array"))?;
+            if alpn.is_empty() {
+                return Err(format!("{kind} tls.alpn must not be empty"));
+            }
+            for value in alpn {
+                require_non_empty_string(value, kind, "tls.alpn entry")?;
+            }
+        }
+        if let Some(reality) = tls.get("reality") {
+            let reality = reality
+                .as_object()
+                .ok_or_else(|| format!("{kind} tls.reality must be an object"))?;
+            let public_key = reality
+                .get("public_key")
+                .ok_or_else(|| format!("{kind} tls.reality missing public_key"))?;
+            require_non_empty_string(public_key, kind, "tls.reality.public_key")?;
+            if let Some(short_id) = reality.get("short_id") {
+                require_string(short_id, kind, "tls.reality.short_id")?;
+            }
+        }
+        if let Some(utls) = tls.get("utls") {
+            let utls = utls
+                .as_object()
+                .ok_or_else(|| format!("{kind} tls.utls must be an object"))?;
+            if let Some(fingerprint) = utls.get("fingerprint") {
+                require_non_empty_string(fingerprint, kind, "tls.utls.fingerprint")?;
+            }
+        }
+    }
+    if let Some(transport) = object.get("transport") {
+        let transport = transport
+            .as_object()
+            .ok_or_else(|| format!("{kind} transport must be an object"))?;
+        let transport_type = transport
+            .get("type")
+            .ok_or_else(|| format!("{kind} transport missing type"))?;
+        require_non_empty_string(transport_type, kind, "transport.type")?;
+        for field in ["path", "service_name"] {
+            if let Some(value) = transport.get(field) {
+                require_non_empty_string(value, kind, &format!("transport.{field}"))?;
+            }
+        }
+        if let Some(host) = transport.get("host") {
+            match host {
+                Value::String(host) if !host.trim().is_empty() => {}
+                Value::Array(hosts) if !hosts.is_empty() => {
+                    for host in hosts {
+                        require_non_empty_string(host, kind, "transport.host entry")?;
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "{kind} transport.host must be a non-empty string or array"
+                    ))
+                }
+            }
+        }
+        if let Some(headers) = transport.get("headers") {
+            let headers = headers
+                .as_object()
+                .ok_or_else(|| format!("{kind} transport.headers must be an object"))?;
+            for (name, value) in headers {
+                if !value.is_string() {
+                    return Err(format!("{kind} transport.headers.{name} must be a string"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn require_non_empty_string(value: &Value, kind: &str, field: &str) -> Result<(), String> {
+    let value = require_string(value, kind, field)?;
+    if value.trim().is_empty() {
+        return Err(format!("{kind} {field} must not be empty"));
+    }
+    Ok(())
+}
+
+fn require_string<'a>(value: &'a Value, kind: &str, field: &str) -> Result<&'a str, String> {
+    value
+        .as_str()
+        .ok_or_else(|| format!("{kind} {field} must be a string"))
 }
 
 fn parse_sing_box_body(text: &str, source: &str) -> Result<Option<ParseOutcome>, String> {
@@ -327,7 +427,10 @@ fn parse_sing_box_outbounds(
             continue;
         }
         let (Some(server), Some(port)) = (
-            object.get("server").and_then(Value::as_str),
+            object
+                .get("server")
+                .and_then(Value::as_str)
+                .filter(|server| !server.trim().is_empty()),
             object.get("server_port").and_then(Value::as_u64),
         ) else {
             super::push_limited(
@@ -512,6 +615,42 @@ mod tests {
         let outbound = outcome.nodes[0].outbound.value();
         assert!(outbound["dial"].get("detour").is_none());
         assert_eq!(outbound["dial"]["bind_interface"], "eth0");
+    }
+
+    #[test]
+    fn rejects_malformed_sing_box_transport_but_keeps_siblings() {
+        let body = serde_json::json!({
+            "outbounds": [
+                {
+                    "type": "vless", "tag": "bad", "server": "example.com",
+                    "server_port": 443,
+                    "uuid": "11111111-1111-1111-1111-111111111111",
+                    "tls": { "enabled": true, "reality": { "short_id": "01" } }
+                },
+                {
+                    "type": "shadowsocks", "tag": "good", "server": "example.com",
+                    "server_port": 443, "method": "aes-128-gcm", "password": "p"
+                },
+                {
+                    "type": "vless", "tag": "empty-server", "server": "  ",
+                    "server_port": 443,
+                    "uuid": "11111111-1111-1111-1111-111111111111"
+                }
+            ]
+        })
+        .to_string();
+        let outcome = detect_and_parse(&body, "test").unwrap();
+        assert_eq!(outcome.nodes.len(), 1);
+        assert_eq!(outcome.nodes[0].name, "good");
+        assert_eq!(outcome.unsupported.len(), 2);
+        assert!(outcome
+            .unsupported
+            .iter()
+            .any(|node| node.reason.contains("public_key")));
+        assert!(outcome
+            .unsupported
+            .iter()
+            .any(|node| node.reason.contains("server")));
     }
 
     #[test]
