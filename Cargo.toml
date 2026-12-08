@@ -17,7 +17,7 @@ clap = { version = "4", default-features = false, features = ["std", "help", "us
 crossterm = "0.29"
 directories = "6"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
-if-addrs = "0.15"
+if-addrs = "0.16"
 jiff = "1"
 libc = "0.2"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
@@ -26,7 +26,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-serde-saphyr = { version = "2.1", default-features = false, features = ["deserialize"] }
+serde-saphyr = { version = "3.0", default-features = false, features = ["deserialize"] }
 tar = { version = "0.4", default-features = false }
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }

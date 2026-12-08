@@ -23,7 +23,7 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 |---|---|---|
 | `allocator-api2` | `0.2.22` | MIT OR Apache-2.0 |
 | `annotate-snippets` | `0.12.18` | MIT OR Apache-2.0 |
-| `anstyle` | `1.0.14` | MIT OR Apache-2.0 |
+| `anstyle` | `1.0.15` | MIT OR Apache-2.0 |
 | `anyhow` | `1.0.105` | MIT OR Apache-2.0 |
 | `approx` | `0.5.1` | Apache-2.0 |
 | `arraydeque` | `0.5.1` | MIT/Apache-2.0 |
@@ -36,7 +36,7 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `by_address` | `1.2.1` | MIT OR Apache-2.0 |
 | `bytes` | `1.12.2` | MIT |
 | `castaway` | `0.2.4` | MIT |
-| `cc` | `1.12.0` | MIT OR Apache-2.0 |
+| `cc` | `1.13.0` | MIT OR Apache-2.0 |
 | `cfg-if` | `1.0.5` | MIT OR Apache-2.0 |
 | `cfg_aliases` | `0.2.2` | MIT |
 | `chacha20` | `0.10.2` | MIT OR Apache-2.0 |
@@ -70,7 +70,7 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `errno` | `0.3.15` | MIT OR Apache-2.0 |
 | `fastrand` | `2.5.0` | Apache-2.0 OR MIT |
 | `filetime` | `0.2.30` | MIT/Apache-2.0 |
-| `find-msvc-tools` | `0.1.16` | MIT OR Apache-2.0 |
+| `find-msvc-tools` | `0.1.17` | MIT OR Apache-2.0 |
 | `flate2` | `1.1.11` | MIT OR Apache-2.0 |
 | `foldhash` | `0.2.0` | Zlib |
 | `form_urlencoded` | `1.2.3` | MIT OR Apache-2.0 |
@@ -79,15 +79,15 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `futures-task` | `0.3.34` | MIT OR Apache-2.0 |
 | `futures-util` | `0.3.34` | MIT OR Apache-2.0 |
 | `getrandom` | `0.2.17` | MIT OR Apache-2.0 |
-| `getrandom` | `0.4.3` | MIT OR Apache-2.0 |
-| `granit-parser` | `2.2.0` | MIT OR Apache-2.0 |
+| `getrandom` | `0.4.4` | MIT OR Apache-2.0 |
+| `granit-parser` | `3.0.1` | MIT OR Apache-2.0 |
 | `hashbrown` | `0.17.2` | MIT OR Apache-2.0 |
 | `heck` | `0.5.0` | MIT OR Apache-2.0 |
-| `http` | `1.5.0` | MIT OR Apache-2.0 |
+| `http` | `1.6.0` | MIT OR Apache-2.0 |
 | `http-body` | `1.1.0` | MIT |
 | `http-body-util` | `0.1.5` | MIT |
 | `httparse` | `1.10.1` | MIT OR Apache-2.0 |
-| `hyper` | `1.13.0` | MIT |
+| `hyper` | `1.13.1` | MIT |
 | `hyper-rustls` | `0.27.10` | Apache-2.0 OR ISC OR MIT |
 | `hyper-util` | `0.1.21` | MIT |
 | `icu_collections` | `2.4.0` | Unicode-3.0 |
@@ -100,16 +100,16 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `ident_case` | `1.0.1` | MIT/Apache-2.0 |
 | `idna` | `1.1.0` | MIT OR Apache-2.0 |
 | `idna_adapter` | `1.2.2` | Apache-2.0 OR MIT |
-| `if-addrs` | `0.15.0` | MIT OR BSD-3-Clause |
+| `if-addrs` | `0.16.0` | MIT OR BSD-3-Clause |
 | `indexmap` | `2.14.2` | Apache-2.0 OR MIT |
 | `indoc` | `2.0.8` | MIT OR Apache-2.0 |
 | `instability` | `0.3.14` | MIT |
 | `ipnet` | `2.12.3` | MIT OR Apache-2.0 |
 | `itertools` | `0.14.0` | MIT OR Apache-2.0 |
 | `itoa` | `1.0.19` | MIT OR Apache-2.0 |
-| `jiff` | `1.0.3` | Unlicense OR MIT |
-| `jiff-core` | `1.0.2` | Unlicense OR MIT |
-| `jiff-static` | `1.0.3` | Unlicense OR MIT |
+| `jiff` | `1.1.0` | Unlicense OR MIT |
+| `jiff-core` | `1.1.0` | Unlicense OR MIT |
+| `jiff-static` | `1.1.0` | Unlicense OR MIT |
 | `jiff-tzdb` | `1.0.0` | Unlicense OR MIT |
 | `jiff-tzdb-platform` | `1.0.0` | Unlicense OR MIT |
 | `js-sys` | `0.3.107` | MIT OR Apache-2.0 |
@@ -125,7 +125,7 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `log` | `0.4.35` | MIT OR Apache-2.0 |
 | `lru` | `0.18.5` | MIT |
 | `lru-slab` | `0.1.3` | MIT OR Apache-2.0 OR Zlib |
-| `memchr` | `2.8.3` | Unlicense OR MIT |
+| `memchr` | `2.8.4` | Unlicense OR MIT |
 | `mio` | `1.2.5` | MIT |
 | `multiversion_no_op` | `1.0.0` | Apache-2.0 OR MIT |
 | `nix` | `0.32.0` | MIT |
@@ -140,7 +140,7 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `parking_lot` | `0.12.5` | MIT OR Apache-2.0 |
 | `parking_lot_core` | `0.9.12` | MIT OR Apache-2.0 |
 | `percent-encoding` | `2.3.2` | MIT OR Apache-2.0 |
-| `pin-project-lite` | `0.2.18` | Apache-2.0 OR MIT |
+| `pin-project-lite` | `0.2.19` | Apache-2.0 OR MIT |
 | `portable-atomic` | `1.15.0` | Apache-2.0 OR MIT |
 | `portable-atomic-util` | `0.2.8` | Apache-2.0 OR MIT |
 | `potential_utf` | `0.1.6` | Unicode-3.0 |
@@ -150,7 +150,7 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `quinn-proto` | `0.11.19` | MIT OR Apache-2.0 |
 | `quinn-udp` | `0.5.16` | MIT OR Apache-2.0 |
 | `quote` | `1.0.47` | MIT OR Apache-2.0 |
-| `r-efi` | `6.0.0` | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
+| `r-efi` | `7.2.0` | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
 | `rand` | `0.10.4` | MIT OR Apache-2.0 |
 | `rand_core` | `0.10.1` | MIT OR Apache-2.0 |
 | `rand_pcg` | `0.10.3` | MIT OR Apache-2.0 |
@@ -162,10 +162,10 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `redox_users` | `0.5.3` | MIT |
 | `reqwest` | `0.12.28` | MIT OR Apache-2.0 |
 | `ring` | `0.17.14` | Apache-2.0 AND ISC |
-| `rustc-hash` | `2.1.3` | Apache-2.0 OR MIT |
+| `rustc-hash` | `2.1.4` | Apache-2.0 OR MIT |
 | `rustc_version` | `0.4.1` | MIT OR Apache-2.0 |
 | `rustix` | `1.1.6` | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
-| `rustls` | `0.23.46` | Apache-2.0 OR ISC OR MIT |
+| `rustls` | `0.23.48` | Apache-2.0 OR ISC OR MIT |
 | `rustls-pki-types` | `1.16.0` | MIT OR Apache-2.0 |
 | `rustls-webpki` | `0.103.17` | ISC |
 | `rustversion` | `1.0.23` | MIT OR Apache-2.0 |
@@ -173,16 +173,16 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `scopeguard` | `1.2.0` | MIT OR Apache-2.0 |
 | `semver` | `1.0.28` | MIT OR Apache-2.0 |
 | `serde` | `1.0.229` | MIT OR Apache-2.0 |
-| `serde-saphyr` | `2.2.0` | MIT OR Apache-2.0 |
+| `serde-saphyr` | `3.0.0` | MIT OR Apache-2.0 |
 | `serde_core` | `1.0.229` | MIT OR Apache-2.0 |
 | `serde_derive` | `1.0.229` | MIT OR Apache-2.0 |
-| `serde_json` | `1.0.154` | MIT OR Apache-2.0 |
+| `serde_json` | `1.0.157` | MIT OR Apache-2.0 |
 | `serde_spanned` | `1.1.3` | MIT OR Apache-2.0 |
 | `serde_urlencoded` | `0.7.1` | MIT/Apache-2.0 |
 | `shlex` | `2.0.1` | MIT OR Apache-2.0 |
 | `signal-hook` | `0.3.18` | Apache-2.0/MIT |
 | `signal-hook-mio` | `0.2.5` | MIT OR Apache-2.0 |
-| `signal-hook-registry` | `1.4.8` | MIT OR Apache-2.0 |
+| `signal-hook-registry` | `1.4.9` | MIT OR Apache-2.0 |
 | `simdutf8` | `0.1.5` | MIT OR Apache-2.0 |
 | `slab` | `0.4.12` | MIT |
 | `smallvec` | `1.16.6` | MIT OR Apache-2.0 |
@@ -195,7 +195,7 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `subtle` | `2.6.1` | BSD-3-Clause |
 | `syn` | `2.0.119` | MIT OR Apache-2.0 |
 | `syn` | `3.0.10` | MIT OR Apache-2.0 |
-| `sync_wrapper` | `1.0.2` | Apache-2.0 |
+| `sync_wrapper` | `1.0.3` | Apache-2.0 |
 | `synstructure` | `0.14.0` | MIT |
 | `tar` | `0.4.46` | MIT OR Apache-2.0 |
 | `tempfile` | `3.27.0` | MIT OR Apache-2.0 |
