@@ -50,6 +50,7 @@ fn rate_bucket(message: &ClientMsg) -> RateBucket {
     }
 }
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
+const OUTDATED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const EVENT_QUEUE_SOFT_LIMIT: usize = 512;
 const INPUT_BACKPRESSURE_DELAY: Duration = Duration::from_millis(50);
@@ -659,6 +660,7 @@ pub async fn daemon_is_running(socket: &Path) -> bool {
 
 async fn open_control(
     socket: &Path,
+    version: u32,
 ) -> io::Result<(tokio::io::Lines<BufReader<OwnedReadHalf>>, OwnedWriteHalf)> {
     let stream = UnixStream::connect(socket).await?;
     let (read_half, mut write_half) = stream.into_split();
@@ -666,7 +668,7 @@ async fn open_control(
         &mut write_half,
         &ClientMsg::Hello {
             viewer: false,
-            version: PROTOCOL_VERSION,
+            version,
         },
     )
     .await?;
@@ -709,7 +711,7 @@ async fn read_control_response<T>(
 }
 
 pub async fn control_start(socket: &Path) -> io::Result<Ack> {
-    let (mut lines, mut write_half) = open_control(socket).await?;
+    let (mut lines, mut write_half) = open_control(socket, PROTOCOL_VERSION).await?;
     send(&mut write_half, &ClientMsg::StartProxy).await?;
     read_control_response(
         &mut lines,
@@ -725,7 +727,7 @@ pub async fn control_start(socket: &Path) -> io::Result<Ack> {
 }
 
 pub async fn control_status(socket: &Path) -> io::Result<DaemonStatus> {
-    let (mut lines, mut write_half) = open_control(socket).await?;
+    let (mut lines, mut write_half) = open_control(socket, PROTOCOL_VERSION).await?;
     send(&mut write_half, &ClientMsg::Status).await?;
     read_control_response(
         &mut lines,
@@ -741,7 +743,7 @@ pub async fn control_status(socket: &Path) -> io::Result<DaemonStatus> {
 }
 
 pub async fn control_shutdown(socket: &Path) -> io::Result<()> {
-    let (mut lines, mut write_half) = open_control(socket).await?;
+    let (mut lines, mut write_half) = open_control(socket, PROTOCOL_VERSION).await?;
     send(&mut write_half, &ClientMsg::Shutdown).await?;
     read_control_response(
         &mut lines,
@@ -775,6 +777,40 @@ async fn reject_incompatible(mut write: OwnedWriteHalf, got: u32) {
     let _ = write.write_all(&line).await;
 }
 
+/// Ask a daemon that rejected our protocol to shut down by speaking the
+/// protocol version it reported. Only call this after `protocol_mismatch`
+/// confirmed the peer is a DFRelay daemon: the `Incompatible` reply is the
+/// identity proof that makes terminating it safe.
+pub async fn shutdown_incompatible(socket: &Path, daemon_protocol: u32) -> io::Result<()> {
+    if daemon_protocol == PROTOCOL_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "daemon reports the current protocol; use control_shutdown instead",
+        ));
+    }
+    let (mut lines, mut write_half) = open_control(socket, daemon_protocol).await?;
+    send(&mut write_half, &ClientMsg::Shutdown).await?;
+    read_control_response(
+        &mut lines,
+        OUTDATED_SHUTDOWN_TIMEOUT,
+        "outdated daemon did not acknowledge shutdown",
+        "outdated daemon closed the control connection before acknowledging shutdown",
+        |message| matches!(message, ServerMsg::Ack { .. }).then_some(()),
+    )
+    .await?;
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_WAIT;
+    while tokio::time::Instant::now() < deadline {
+        if !daemon_is_running(socket).await {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "outdated daemon is still running after shutdown",
+    ))
+}
+
 async fn send(write: &mut OwnedWriteHalf, message: &ClientMsg) -> io::Result<()> {
     let mut line = serde_json::to_vec(message)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
@@ -782,13 +818,39 @@ async fn send(write: &mut OwnedWriteHalf, message: &ClientMsg) -> io::Result<()>
     write.write_all(&line).await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtocolMismatch {
+    pub daemon: u32,
+    pub client: u32,
+}
+
+impl std::fmt::Display for ProtocolMismatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "daemon protocol {} does not match client protocol {}; restart the daemon",
+            self.daemon, self.client
+        )
+    }
+}
+
+impl std::error::Error for ProtocolMismatch {}
+
 fn incompatible_error(daemon_version: u32, client_version: u32) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        format!(
-            "daemon protocol {daemon_version} does not match client protocol {client_version}; restart the daemon"
-        ),
+        ProtocolMismatch {
+            daemon: daemon_version,
+            client: client_version,
+        },
     )
+}
+
+/// Returns the daemon protocol version when `err` is an `Incompatible` reply.
+pub fn protocol_mismatch(err: &io::Error) -> Option<u32> {
+    err.get_ref()?
+        .downcast_ref::<ProtocolMismatch>()
+        .map(|mismatch| mismatch.daemon)
 }
 
 #[cfg(test)]
@@ -1342,8 +1404,84 @@ mod tests {
 
     #[test]
     fn incompatible_error_labels_daemon_and_client_versions() {
-        let message = incompatible_error(7, 5).to_string();
+        let err = incompatible_error(7, 5);
+        let message = err.to_string();
         assert!(message.contains("daemon protocol 7"), "{message}");
         assert!(message.contains("client protocol 5"), "{message}");
+        assert_eq!(protocol_mismatch(&err), Some(7));
+        assert_eq!(protocol_mismatch(&io::Error::other("other")), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_incompatible_speaks_the_daemon_protocol() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server_path = path.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            let line = lines.next_line().await.unwrap().unwrap();
+            let ClientMsg::Hello { version, .. } = serde_json::from_str(&line).unwrap() else {
+                panic!("first message must be Hello");
+            };
+            assert_eq!(version, PROTOCOL_VERSION);
+            let reply = serde_json::to_string(&ServerMsg::Incompatible {
+                expected: 3,
+                got: PROTOCOL_VERSION,
+            })
+            .unwrap();
+            write
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+            drop(lines);
+            drop(write);
+
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            let line = lines.next_line().await.unwrap().unwrap();
+            let ClientMsg::Hello { version, .. } = serde_json::from_str(&line).unwrap() else {
+                panic!("first message must be Hello");
+            };
+            assert_eq!(version, 3, "compat hello must use the daemon protocol");
+            let line = lines.next_line().await.unwrap().unwrap();
+            assert!(matches!(
+                serde_json::from_str::<ClientMsg>(&line).unwrap(),
+                ClientMsg::Shutdown
+            ));
+            let ack = serde_json::to_string(&ServerMsg::Ack {
+                ok: true,
+                message: "stopping".into(),
+            })
+            .unwrap();
+            write
+                .write_all(format!("{ack}\n").as_bytes())
+                .await
+                .unwrap();
+            drop(lines);
+            drop(write);
+            drop(listener);
+            std::fs::remove_file(&server_path).unwrap();
+        });
+
+        let err = control_status(&path).await.unwrap_err();
+        assert_eq!(protocol_mismatch(&err), Some(3));
+
+        shutdown_incompatible(&path, 3).await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_incompatible_rejects_the_current_protocol() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let err = shutdown_incompatible(&dir.path().join("missing.sock"), PROTOCOL_VERSION)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

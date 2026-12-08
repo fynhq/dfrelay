@@ -232,9 +232,19 @@ async fn serve(config: Config, paths: Paths, logger: Logger) -> anyhow::Result<(
 async fn start_daemon(cli: &Cli, paths: &Paths) -> anyhow::Result<()> {
     let socket = paths.control_socket();
     if ipc::daemon_is_running(&socket).await {
-        let status = ipc::control_status(&socket).await.context(
-            "query DFRelay daemon status; the daemon is running but did not answer (try `dfr restart`)",
-        )?;
+        let status = match ipc::control_status(&socket).await {
+            Ok(status) => status,
+            Err(err) => match ipc::protocol_mismatch(&err) {
+                Some(daemon_protocol) => bail!(
+                    "DFRelay daemon protocol {daemon_protocol} is outdated; run `dfr restart` to replace it"
+                ),
+                None => {
+                    return Err(err).context(
+                        "query DFRelay daemon status; the daemon is running but did not answer (try `dfr restart`)",
+                    )
+                }
+            },
+        };
         if status.proxy != ProxyStatus::Running {
             let ack = ipc::control_start(&socket)
                 .await
@@ -303,9 +313,17 @@ async fn stop_daemon(paths: &Paths) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let status = ipc::control_status(&socket)
-        .await
-        .context("query DFRelay daemon status; refusing to stop an unverifiable daemon")?;
+    let status = match ipc::control_status(&socket).await {
+        Ok(status) => status,
+        Err(err) => match ipc::protocol_mismatch(&err) {
+            Some(daemon_protocol) => return stop_outdated_daemon(paths, daemon_protocol).await,
+            None => {
+                return Err(err).context(
+                    "query DFRelay daemon status; refusing to stop an unverifiable daemon",
+                )
+            }
+        },
+    };
     if status.managed {
         let Some(identity) = status.service.clone() else {
             bail!(
@@ -335,9 +353,18 @@ async fn restart_daemon(cli: &Cli, paths: &Paths) -> anyhow::Result<()> {
     let socket = paths.control_socket();
     let was_running = ipc::daemon_is_running(&socket).await;
     if was_running {
-        let status = ipc::control_status(&socket)
-            .await
-            .context("query DFRelay daemon status; refusing to restart an unverifiable daemon")?;
+        let status =
+            match ipc::control_status(&socket).await {
+                Ok(status) => status,
+                Err(err) => match ipc::protocol_mismatch(&err) {
+                    Some(daemon_protocol) => {
+                        return restart_outdated_daemon(cli, paths, daemon_protocol).await;
+                    }
+                    None => return Err(err).context(
+                        "query DFRelay daemon status; refusing to restart an unverifiable daemon",
+                    ),
+                },
+            };
         if status.managed {
             let Some(identity) = status.service.clone() else {
                 bail!(
@@ -402,6 +429,94 @@ async fn restart_daemon(cli: &Cli, paths: &Paths) -> anyhow::Result<()> {
     println!("DFRelay started; run `dfr` to attach.");
     report_start(&socket).await;
     Ok(())
+}
+
+async fn stop_outdated_daemon(paths: &Paths, daemon_protocol: u32) -> anyhow::Result<()> {
+    let socket = paths.control_socket();
+    if let Some(marker) = service_marker(paths)? {
+        let identity = service_identity(marker)?;
+        match service::control(&identity, ServiceAction::Stop, None) {
+            Ok(ServiceReport::NotRunning) | Err(ServiceError::Missing(_)) => {
+                return shutdown_outdated_daemon(&socket, daemon_protocol).await;
+            }
+            Ok(_) => {}
+            Err(err) => return Err(err).context("stop DFRelay through the service manager"),
+        }
+        wait_for_socket_gone(&socket, Duration::from_secs(15))
+            .await
+            .with_context(|| {
+                format!(
+                    "DFRelay service {} did not stop; check the service manager",
+                    identity.summary()
+                )
+            })?;
+        println!("DFRelay stopped via {}.", identity.summary());
+        return Ok(());
+    }
+    shutdown_outdated_daemon(&socket, daemon_protocol).await
+}
+
+async fn shutdown_outdated_daemon(socket: &Path, daemon_protocol: u32) -> anyhow::Result<()> {
+    ipc::shutdown_incompatible(socket, daemon_protocol)
+        .await
+        .with_context(|| {
+            format!(
+                "stop the outdated DFRelay daemon (protocol {daemon_protocol}); if it does not exit, terminate the process and run `dfr start`"
+            )
+        })?;
+    println!("DFRelay stopped.");
+    Ok(())
+}
+
+async fn restart_outdated_daemon(
+    cli: &Cli,
+    paths: &Paths,
+    daemon_protocol: u32,
+) -> anyhow::Result<()> {
+    let socket = paths.control_socket();
+    if let Some(marker) = service_marker(paths)? {
+        let identity = service_identity(marker)?;
+        match service::control(&identity, ServiceAction::Restart, None) {
+            Ok(_) => {
+                wait_for_current_daemon(&socket, Duration::from_secs(30))
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "DFRelay service {} did not bring up a matching daemon; check that it runs the upgraded binary",
+                            identity.summary()
+                        )
+                    })?;
+                println!(
+                    "DFRelay restarted via {}; run `dfr` to attach.",
+                    identity.summary()
+                );
+                report_start(&socket).await;
+                Ok(())
+            }
+            Err(ServiceError::Missing(_)) => bail!(
+                "an outdated DFRelay daemon (protocol {daemon_protocol}) is running, but service {} is not installed; stop the daemon, run `dfr service forget`, then `dfr start`",
+                identity.summary()
+            ),
+            Err(err) => Err(err).context("restart DFRelay through the service manager"),
+        }
+    } else {
+        ipc::shutdown_incompatible(&socket, daemon_protocol)
+            .await
+            .with_context(|| {
+                format!(
+                    "stop the outdated DFRelay daemon (protocol {daemon_protocol}); if it does not exit, terminate the process and run `dfr start`"
+                )
+            })?;
+        wait_for_daemon_lock(&paths.data_dir, Duration::from_secs(5))
+            .await
+            .context("wait for the previous DFRelay daemon to exit")?;
+        ipc::spawn_daemon(cli.config.clone(), cli.data_dir.clone())
+            .context("spawn DFRelay daemon")?;
+        wait_for_socket(&socket, Duration::from_secs(8)).await?;
+        println!("DFRelay restarted; run `dfr` to attach.");
+        report_start(&socket).await;
+        Ok(())
+    }
 }
 
 async fn service_command(paths: &Paths, action: ServiceCommand) -> anyhow::Result<()> {
@@ -578,6 +693,28 @@ async fn wait_for_new_daemon(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     bail!("DFRelay daemon did not restart (pid {old_pid} is still reported)")
+}
+
+async fn wait_for_current_daemon(socket: &Path, timeout: Duration) -> anyhow::Result<DaemonStatus> {
+    let deadline = Instant::now() + timeout;
+    let mut last_mismatch = None;
+    while Instant::now() < deadline {
+        match ipc::control_status(socket).await {
+            Ok(status) => return Ok(status),
+            Err(err) => {
+                if let Some(daemon_protocol) = ipc::protocol_mismatch(&err) {
+                    last_mismatch = Some(daemon_protocol);
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    match last_mismatch {
+        Some(daemon_protocol) => bail!(
+            "DFRelay daemon is still reporting outdated protocol {daemon_protocol}; the service likely runs an older binary"
+        ),
+        None => bail!("DFRelay daemon did not come up after the service restart"),
+    }
 }
 
 async fn wait_for_proxy(socket: &Path, timeout: Duration) -> Option<DaemonStatus> {
