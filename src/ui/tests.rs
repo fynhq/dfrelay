@@ -98,7 +98,7 @@ fn dashboard_labels_keep_two_spaces_before_values() {
         UnicodeWidthStr::width(line.spans[0].content.as_ref()),
         DASHBOARD_LABEL_WIDTH
     );
-    for lang in [Lang::Zh, Lang::En] {
+    for lang in Lang::ALL {
         let text = lang.text();
         for label in [
             text.listen,
@@ -609,25 +609,26 @@ async fn header_shows_only_status_node_connections_and_network() {
 #[test]
 fn node_columns_keep_fixed_widths_and_an_adaptive_name() {
     assert_eq!(NODE_SOURCE_WIDTH, 14);
-    let widths = |total: u16| {
-        Layout::horizontal(NODE_COLUMNS)
+    let widths = |columns: [Constraint; 5], total: u16| {
+        Layout::horizontal(columns)
             .spacing(TABLE_COLUMN_SPACING)
             .split(Rect::new(0, 0, total, 1))
             .iter()
             .map(|column| column.width)
             .collect::<Vec<_>>()
     };
-    let fixed = NODE_SOURCE_WIDTH + 11 + 4 + 8;
-    let wide = widths(94);
-    assert_eq!(wide[1], NODE_SOURCE_WIDTH);
-    assert_eq!(wide[2], 11);
-    assert_eq!(wide[3], 4);
-    assert_eq!(wide[4], 8);
-    assert_eq!(wide[0], 94 - 4 * 2 - fixed);
+    let en = widths(node_columns(Lang::En.text()), 94);
+    assert_eq!(en[1], NODE_SOURCE_WIDTH);
+    assert_eq!(en[2], 11);
+    assert_eq!(en[3], 4);
+    assert_eq!(en[4], 8);
+    let en_fixed = NODE_SOURCE_WIDTH + 11 + 4 + 8;
+    assert_eq!(en[0], 94 - 4 * 2 - en_fixed);
+    assert!(widths(node_columns(Lang::En.text()), 74)[0] < en[0]);
 
-    let narrow = widths(74);
-    assert_eq!(narrow[0], 74 - 4 * 2 - fixed);
-    assert!(narrow[0] < wide[0]);
+    let fa = widths(node_columns(Lang::Fa.text()), 94);
+    assert_eq!(fa[3], 6);
+    assert_eq!(fa[0] + 2, en[0]);
 }
 
 #[test]
@@ -644,7 +645,7 @@ fn subscription_value_widths_follow_the_table_layout() {
 
 #[tokio::test]
 async fn tables_keep_two_spaces_between_columns_and_one_at_the_right_edge() {
-    for lang in [Lang::Zh, Lang::En] {
+    for lang in Lang::ALL {
         let (app, _dir) = test_app(lang).await;
         let text = lang.text();
         let mut view = app.view();
@@ -674,7 +675,11 @@ async fn tables_keep_two_spaces_between_columns_and_one_at_the_right_edge() {
             "{lang:?}"
         );
         assert_eq!(auto, protocol + 11 + 2, "{lang:?}");
-        assert_eq!(latency, auto + 4 + 2, "{lang:?}");
+        assert_eq!(
+            latency,
+            auto + UnicodeWidthStr::width(text.nodes_auto).max(4) + 2,
+            "{lang:?}"
+        );
         assert_eq!(latency + 8, 98, "{lang:?}");
         assert_eq!(header[98], " ", "{lang:?}");
         let content: String = rows.iter().flatten().map(String::as_str).collect();
@@ -736,6 +741,69 @@ async fn tables_keep_two_spaces_between_columns_and_one_at_the_right_edge() {
         let content: String = rows.iter().flatten().map(String::as_str).collect();
         assert!(content.contains("↓ 2.0 K ↑ 1.0 K"), "{lang:?}");
         assert!(content.contains("1:02:05"), "{lang:?}");
+    }
+}
+
+#[tokio::test]
+async fn list_headers_fit_at_sixty_columns_in_every_language() {
+    for lang in Lang::ALL {
+        let (app, _dir) = test_app(lang).await;
+        let text = lang.text();
+        let mut view = app.view();
+
+        view.page = Page::Nodes;
+        view.nodes = vec![crate::view::NodeView {
+            tag: "n1".to_string(),
+            name: "node".to_string(),
+            source: "source".to_string(),
+            protocol: "ss".to_string(),
+        }];
+        let rows = rendered_rows(&view, 60, 24);
+        assert!(
+            rows.iter().any(|row| {
+                find_cell_text(row, text.nodes_source).is_some()
+                    && find_cell_text(row, text.nodes_protocol).is_some()
+                    && find_cell_text(row, text.nodes_auto).is_some()
+                    && find_cell_text(row, text.nodes_latency).is_some()
+            }),
+            "{lang:?}: nodes header"
+        );
+
+        view.page = Page::Subscriptions;
+        view.subscriptions = vec![crate::view::SubscriptionView {
+            name: "example".to_string(),
+            url: "https://example.com/sub".to_string(),
+            enabled: true,
+            node_count: 8,
+            unsupported_count: 0,
+            last_updated: Some("2026-10-31 12:34:56".to_string()),
+            error: None,
+            stale: false,
+        }];
+        let rows = rendered_rows(&view, 60, 24);
+        assert!(
+            rows.iter().any(|row| {
+                find_cell_text(row, text.subscriptions_name).is_some()
+                    && find_cell_text(row, text.subscriptions_url).is_some()
+                    && find_cell_text(row, text.subscriptions_nodes).is_some()
+                    && find_cell_text(row, text.subscriptions_updated).is_some()
+            }),
+            "{lang:?}: subscriptions header"
+        );
+
+        view.page = Page::Connections;
+        view.metrics.connections = vec![connection()];
+        view.metrics.total_connections = 1;
+        let rows = rendered_rows(&view, 60, 24);
+        assert!(
+            rows.iter().any(|row| {
+                find_cell_text(row, text.connections_dest).is_some()
+                    && find_cell_text(row, text.connections_network).is_some()
+                    && find_cell_text(row, text.connections_traffic).is_some()
+                    && find_cell_text(row, text.connections_duration).is_some()
+            }),
+            "{lang:?}: connections header"
+        );
     }
 }
 
@@ -1936,21 +2004,35 @@ async fn dashboard_shows_app_version_and_prefixed_singbox_version() {
 }
 
 #[tokio::test]
-async fn footer_shows_the_language_it_switches_to() {
-    let (app, _dir) = test_app(Lang::Zh).await;
-    let content: String = rendered(&app, 30)
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    assert!(content.contains("LLanguage"));
-    assert!(!content.contains("L语言"));
+async fn footer_shows_the_localized_language_label() {
+    for lang in Lang::ALL {
+        let (app, _dir) = test_app(lang).await;
+        let content: String = rendered(&app, 30)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let expected = format!("L{}", lang.text().settings_language);
+        assert!(content.contains(&expected), "{lang:?}: {content}");
+    }
+}
 
-    let (app, _dir) = test_app(Lang::En).await;
-    let content: String = rendered(&app, 30)
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    assert!(content.contains("L语言"));
+#[tokio::test]
+async fn language_picker_lists_every_language_and_its_hint() {
+    let (mut app, _dir) = test_app(Lang::Zh).await;
+    app.ui_state.overlay = Some(Overlay::LanguagePicker { selected: 2 });
+    let content = rendered(&app, 30);
+    let compact: String = content.chars().filter(|c| !c.is_whitespace()).collect();
+    for lang in Lang::ALL {
+        let label: String = lang
+            .label()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(compact.contains(&label), "{lang:?}: {compact}");
+    }
+    assert!(compact.contains("语言"), "{compact}");
+    assert!(compact.contains("Enter应用"), "{compact}");
+    assert!(compact.contains("Esc取消"), "{compact}");
 }
 
 fn connection() -> crate::singbox::clash::ConnectionInfo {

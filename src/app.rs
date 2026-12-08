@@ -12,7 +12,7 @@ use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::config::{Config, Paths, SubscriptionConfig};
-use crate::i18n::Text;
+use crate::i18n::{Lang, Text};
 use crate::ipc::{self, ServerMsg};
 use crate::logging::{LogLevel, LogSource, LogTimestamp, Logger};
 use crate::netinfo;
@@ -2025,14 +2025,31 @@ impl App {
         self.refresh_previous_binary_state();
     }
 
-    fn toggle_language(&mut self) {
+    pub(super) fn open_language_picker(&mut self) {
+        self.ui_state.overlay = Some(Overlay::LanguagePicker {
+            selected: self.config.language.index(),
+        });
+        self.ui_state.message = None;
+    }
+
+    pub(super) fn apply_language_selection(&mut self) {
+        let selected = match &self.ui_state.overlay {
+            Some(Overlay::LanguagePicker { selected }) => *selected,
+            _ => return,
+        };
+        let Some(language) = Lang::ALL.get(selected).copied() else {
+            self.close_overlay();
+            return;
+        };
         let mut config = self.config.clone();
-        config.language = config.language.toggle();
+        config.language = language;
         if let Err(err) = self.save_config_changes(config) {
             self.ui_state.last_error = Some(err);
-        } else {
-            self.notify(self.text().settings_saved);
+            self.close_overlay();
+            return;
         }
+        self.close_overlay();
+        self.notify(self.text().settings_saved);
     }
 
     pub fn toggle_allow_lan(&mut self) {

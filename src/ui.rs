@@ -10,7 +10,7 @@ use ratatui::widgets::{
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::i18n::Text;
+use crate::i18n::{Lang, Text};
 use crate::logging::{LogLevel, LogLine, LogSource};
 use crate::singbox::tags;
 use crate::state::{
@@ -455,7 +455,7 @@ fn render_nodes(frame: &mut Frame, view: &View, area: ratatui::layout::Rect, tic
         block,
         header,
         rows.collect(),
-        NODE_COLUMNS,
+        node_columns(text),
         selected,
         start,
         end,
@@ -476,13 +476,18 @@ fn visible_row_range(total: usize, selected: usize, height: u16) -> (usize, usiz
 
 const NODE_SOURCE_WIDTH: u16 = 14;
 
-const NODE_COLUMNS: [Constraint; 5] = [
-    Constraint::Fill(1),
-    Constraint::Length(NODE_SOURCE_WIDTH),
-    Constraint::Length(11),
-    Constraint::Length(4),
-    Constraint::Length(8),
-];
+fn node_columns(text: &Text) -> [Constraint; 5] {
+    let auto_width = u16::try_from(UnicodeWidthStr::width(text.nodes_auto))
+        .unwrap_or(4)
+        .max(4);
+    [
+        Constraint::Fill(1),
+        Constraint::Length(NODE_SOURCE_WIDTH),
+        Constraint::Length(11),
+        Constraint::Length(auto_width),
+        Constraint::Length(8),
+    ]
+}
 
 fn active_node_tag(view: &View) -> Option<&str> {
     match view.metrics.selection.selected.as_deref() {
@@ -1414,7 +1419,55 @@ fn render_overlay(frame: &mut Frame, view: &View, area: Rect, tick: u64, palette
         Overlay::LogDetail { line, scroll } => {
             render_log_detail(frame, view.text(), line, *scroll, area, palette)
         }
+        Overlay::LanguagePicker { selected } => {
+            render_language_picker(frame, view, *selected, area, palette)
+        }
     }
+}
+
+fn render_language_picker(
+    frame: &mut Frame,
+    view: &View,
+    selected: usize,
+    area: Rect,
+    palette: Palette,
+) {
+    let text = view.text();
+    let width = popup_width(area, 12, 32, 48);
+    let inner_width = width.saturating_sub(4) as usize;
+    let selected_style = Style::default().fg(Color::Black).bg(Color::Cyan);
+    let current_style = active_label_style();
+    let mut lines = Vec::new();
+    for (index, lang) in Lang::ALL.iter().enumerate() {
+        let label = truncate_to_width(lang.label(), inner_width.saturating_sub(2));
+        if index == selected {
+            let pad = inner_width.saturating_sub(2 + UnicodeWidthStr::width(label.as_str()));
+            let mut spans = vec![Span::styled("▸ ", selected_style)];
+            spans.push(Span::styled(label, selected_style));
+            if pad > 0 {
+                spans.push(Span::styled(" ".repeat(pad), selected_style));
+            }
+            lines.push(Line::from(spans));
+        } else if *lang == view.config.language {
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(label, current_style),
+            ]));
+        } else {
+            lines.push(Line::from(vec![Span::raw("  "), Span::raw(label)]));
+        }
+    }
+    lines.push(Line::from(""));
+    for chunk in wrap_display_text(text.language_hint, inner_width) {
+        lines.push(Line::from(Span::styled(
+            chunk,
+            Style::default().fg(palette.muted()),
+        )));
+    }
+    let height = popup_height(area, &lines);
+    let popup = centered_rect(area, width, height);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(popup_paragraph(text.settings_language, lines), popup);
 }
 
 fn render_edit_form(frame: &mut Frame, text: &Text, form: &EditForm, area: Rect, palette: Palette) {

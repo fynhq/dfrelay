@@ -287,7 +287,7 @@ pub fn settings_items(allow_lan: bool) -> Vec<SettingsItem> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsAction {
-    ToggleLanguage,
+    OpenLanguage,
     ToggleAllowLan,
     EditLanAuth,
     EditKeywordsInclude,
@@ -317,7 +317,7 @@ impl SettingsItem {
 
     pub fn action(self) -> SettingsAction {
         match self {
-            Self::Language => SettingsAction::ToggleLanguage,
+            Self::Language => SettingsAction::OpenLanguage,
             Self::AllowLan => SettingsAction::ToggleAllowLan,
             Self::LanAuth => SettingsAction::EditLanAuth,
             Self::KeywordsInclude => SettingsAction::EditKeywordsInclude,
@@ -427,6 +427,7 @@ pub enum Overlay {
     Edit(EditForm),
     Setup { selected: usize },
     LogDetail { line: LogLine, scroll: usize },
+    LanguagePicker { selected: usize },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -436,6 +437,7 @@ pub(crate) enum OverlayKind {
     Settings,
     Setup,
     LogDetail,
+    Language,
 }
 
 impl Overlay {
@@ -446,13 +448,14 @@ impl Overlay {
             Self::Edit(EditForm::Settings(_)) => OverlayKind::Settings,
             Self::Setup { .. } => OverlayKind::Setup,
             Self::LogDetail { .. } => OverlayKind::LogDetail,
+            Self::LanguagePicker { .. } => OverlayKind::Language,
         }
     }
 
     pub fn log_detail(&self) -> Option<(&LogLine, usize)> {
         match self {
             Self::LogDetail { line, scroll } => Some((line, *scroll)),
-            Self::Edit(_) | Self::Setup { .. } => None,
+            Self::Edit(_) | Self::Setup { .. } | Self::LanguagePicker { .. } => None,
         }
     }
 }

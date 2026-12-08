@@ -1,4 +1,5 @@
 use super::*;
+use crate::i18n::Lang;
 use crate::logging::LogLine;
 use crate::state::{KeywordField, OverlayKind, SettingsAction, MAIN_PAGES};
 use ring::rand::SecureRandom;
@@ -163,7 +164,7 @@ impl App {
                 self.switch_page(target);
             }
             KeyCode::Char('?') => self.toggle_help(),
-            KeyCode::Char('L') => self.toggle_language(),
+            KeyCode::Char('L') => self.open_language_picker(),
             KeyCode::Char('s') => self.start_or_stop(),
             KeyCode::Char('R') => self.request_restart(),
             KeyCode::Char('r') => self.refresh_current(),
@@ -675,6 +676,7 @@ impl App {
             OverlayKind::Settings => self.handle_settings_form_key(key),
             OverlayKind::Setup => self.handle_setup_overlay_key(key),
             OverlayKind::LogDetail => self.handle_log_detail_key(key),
+            OverlayKind::Language => self.handle_language_picker_key(key),
         }
     }
 
@@ -724,6 +726,31 @@ impl App {
             KeyCode::Char('p') => self.copy_binary_path(),
             KeyCode::Char('r') => self.rescan_inbox(),
             _ => {}
+        }
+    }
+
+    pub(super) fn handle_language_picker_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.close_overlay(),
+            KeyCode::Char('j') | KeyCode::Down => self.move_language_selection(1),
+            KeyCode::Char('k') | KeyCode::Up => self.move_language_selection(-1),
+            KeyCode::Char('g') | KeyCode::Home => self.jump_language_selection(false),
+            KeyCode::Char('G') | KeyCode::End => self.jump_language_selection(true),
+            KeyCode::Enter => self.apply_language_selection(),
+            _ => {}
+        }
+    }
+
+    fn move_language_selection(&mut self, delta: i32) {
+        if let Some(Overlay::LanguagePicker { selected }) = self.ui_state.overlay.as_mut() {
+            let next = (*selected as i32 + delta).clamp(0, Lang::ALL.len() as i32 - 1);
+            *selected = next as usize;
+        }
+    }
+
+    fn jump_language_selection(&mut self, bottom: bool) {
+        if let Some(Overlay::LanguagePicker { selected }) = self.ui_state.overlay.as_mut() {
+            *selected = if bottom { Lang::ALL.len() - 1 } else { 0 };
         }
     }
 
@@ -941,7 +968,7 @@ impl App {
                 self.broadcast(ServerMsg::Copy { text: value });
                 self.notify(self.text().settings_copied);
             }
-            SettingsAction::ToggleLanguage => self.toggle_language(),
+            SettingsAction::OpenLanguage => self.open_language_picker(),
             SettingsAction::ToggleAllowLan => self.toggle_allow_lan(),
             SettingsAction::EditLanAuth => self.open_settings_form(),
             SettingsAction::EditKeywordsInclude => self.open_keyword_form(KeywordField::Include),

@@ -235,10 +235,7 @@ impl View {
     }
 
     pub fn language_label(&self) -> &'static str {
-        match self.config.language {
-            Lang::Zh => "中文",
-            Lang::En => "English",
-        }
+        self.config.language.label()
     }
 
     pub fn binary_status_text(&self) -> String {

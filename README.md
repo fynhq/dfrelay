@@ -25,6 +25,8 @@ English | [中文](#dfrelay-zh)
   `dfr status --json` for external monitoring.
 - TUI with live traffic, connection counts, current node, local/proxy IP, logs
   with level and app/sing-box source filters, and a sing-box management popup.
+- UI in Chinese, English, Persian, Russian, Arabic, and Spanish; switch with the
+  `L` language picker.
 - Headless daemon for systemd/launchd, with foreground `dfr serve`; the TUI is a
   client and never owns the daemon lifecycle.
 - Low memory footprint: typically about 31 MB resident excluding the TUI
@@ -77,8 +79,8 @@ a subscription with `n`, select nodes, and start the proxy with `s`. Point
 applications at `http://127.0.0.1:12000` or `socks5://127.0.0.1:12000`.
 
 Main keys: `q` exit, `s` start/stop proxy, `R` restart proxy (twice), `L`
-language, `?` help, `h`/`l` or arrows switch pages, and `j`/`k` or arrows
-move/scroll.
+language picker, `?` help, `h`/`l` or arrows switch pages, and `j`/`k` or
+arrows move/scroll.
 
 ## Configuration and logs
 
@@ -270,6 +272,7 @@ DFRelay 是一个面向 Linux、macOS 与 Android Termux（arm64）的终端 TUI
   使用的 `dfr status --json`。
 - TUI 展示网速、连接数、当前节点、本机/代理 IP，支持按级别与 app/sing-box
   来源过滤日志，并提供 sing-box 管理弹窗。
+- 界面支持中文、英文、波斯语、俄语、阿拉伯语、西班牙语，按 `L` 打开语言选择弹窗切换。
 - 无界面 daemon 可由 systemd/launchd 托管；TUI 只是客户端，不负责 daemon 生命周期。
 - 内存占用低：常驻通常约 31 MB（不含 TUI，`dfr` 3–4 MB、sing-box 26–28 MB）；实际随平台与节点数变化。
 - sing-box 更新仍由信息弹窗手动触发；DFRelay 自身不提供应用内更新检查，
@@ -315,7 +318,7 @@ dfr service forget  # 移除服务后清理 service marker
 `n` 添加订阅，选择节点后按 `s` 启动。应用代理指向 `http://127.0.0.1:12000` 或
 `socks5://127.0.0.1:12000`。
 
-主要键位：`q` 退出，`s` 启动/停止代理，`R` 重启代理（两次确认），`L` 切换语言，
+主要键位：`q` 退出，`s` 启动/停止代理，`R` 重启代理（两次确认），`L` 语言选择弹窗，
 `?` 帮助，`h`/`l` 或方向键切页，`j`/`k` 或方向键移动/滚动。
 
 ## 配置与日志

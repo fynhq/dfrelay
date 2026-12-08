@@ -6,6 +6,7 @@ use super::subscriptions::{
 };
 use super::ui_state::{ConfirmAction, PageCursor};
 use super::*;
+use crate::i18n::Lang;
 use crate::singbox::binary::InboxCandidate;
 use crate::state::{KeywordField, SettingsField, SettingsItem};
 use crate::view::{BinaryStatus, View};
@@ -779,12 +780,32 @@ async fn stale_subscription_refresh_results_are_ignored() {
 }
 
 #[tokio::test]
+async fn language_key_opens_picker_and_enter_saves_selection() {
+    let (mut app, _dir) = test_app().await;
+    app.handle_key(key(KeyCode::Char('L')));
+    assert!(matches!(
+        app.ui_state.overlay,
+        Some(Overlay::LanguagePicker { selected: 0 })
+    ));
+    app.handle_key(key(KeyCode::Char('j')));
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.config.language, Lang::En);
+    assert!(app.ui_state.overlay.is_none());
+
+    app.handle_key(key(KeyCode::Char('L')));
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.ui_state.overlay.is_none());
+    assert_eq!(app.config.language, Lang::En);
+}
+
+#[tokio::test]
 async fn config_save_failure_keeps_the_in_memory_config() {
     let (mut app, _dir) = test_app().await;
     let _ = std::fs::remove_file(&app.paths.config_file);
     std::fs::create_dir(&app.paths.config_file).unwrap();
     let language = app.config.language;
-    app.toggle_language();
+    app.ui_state.overlay = Some(Overlay::LanguagePicker { selected: 1 });
+    app.apply_language_selection();
     assert_eq!(app.config.language, language);
     assert!(app.ui_state.last_error.is_some());
 }
@@ -858,7 +879,13 @@ async fn settings_jk_selects_and_enter_toggles_or_edits() {
     app.ui_state.selected = setting_index(&app, SettingsItem::Language);
     let language = app.config.language;
     app.handle_key(key(KeyCode::Enter));
-    assert_eq!(app.config.language, language.toggle());
+    assert!(matches!(
+        app.ui_state.overlay,
+        Some(Overlay::LanguagePicker { .. })
+    ));
+    app.handle_key(key(KeyCode::Char('j')));
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.config.language.index(), language.index() + 1);
 
     app.ui_state.selected = setting_index(&app, SettingsItem::AllowLan);
     app.handle_key(key(KeyCode::Enter));

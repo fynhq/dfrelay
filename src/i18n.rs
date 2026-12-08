@@ -6,13 +6,34 @@ pub enum Lang {
     #[default]
     Zh,
     En,
+    Fa,
+    Ru,
+    Ar,
+    Es,
 }
 
 impl Lang {
-    pub fn toggle(self) -> Self {
+    pub const ALL: [Self; 6] = [Self::Zh, Self::En, Self::Fa, Self::Ru, Self::Ar, Self::Es];
+
+    pub fn index(self) -> usize {
         match self {
-            Self::Zh => Self::En,
-            Self::En => Self::Zh,
+            Self::Zh => 0,
+            Self::En => 1,
+            Self::Fa => 2,
+            Self::Ru => 3,
+            Self::Ar => 4,
+            Self::Es => 5,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Zh => "中文",
+            Self::En => "English",
+            Self::Fa => "فارسی",
+            Self::Ru => "Русский",
+            Self::Ar => "العربية",
+            Self::Es => "Español",
         }
     }
 
@@ -20,13 +41,17 @@ impl Lang {
         match self {
             Self::Zh => &ZH,
             Self::En => &EN,
+            Self::Fa => &FA,
+            Self::Ru => &RU,
+            Self::Ar => &AR,
+            Self::Es => &ES,
         }
     }
 
     pub fn running_with_uptime(self, running: &str, uptime: &str) -> String {
         match self {
             Self::Zh => format!("{running}（{uptime}）"),
-            Self::En => format!("{running} ({uptime})"),
+            _ => format!("{running} ({uptime})"),
         }
     }
 }
@@ -116,6 +141,7 @@ pub struct Text {
 
     pub(crate) settings_title: &'static str,
     pub(crate) settings_language: &'static str,
+    pub(crate) language_hint: &'static str,
     pub(crate) settings_port: &'static str,
     pub(crate) settings_allow_lan: &'static str,
     pub(crate) settings_lan_auth: &'static str,
@@ -244,7 +270,7 @@ pub struct Text {
 const ZH_HELP_FOOTER: &[FooterHint] = &[
     FooterHint {
         key: "L",
-        label: "Language",
+        label: "语言",
     },
     FooterHint {
         key: "?",
@@ -266,7 +292,7 @@ const ZH_HELP_SECTIONS: &[HelpSection] = &[
             "s  启动/停止代理",
             "R  重启代理（两次确认）",
             "r  刷新当前页（含代理 IP）",
-            "L  切换语言",
+            "L  打开语言选择",
             "j/k 或 ↓↑  导航/滚动；g/G 或 Home/End 首尾",
         ],
     },
@@ -332,7 +358,7 @@ const ZH_HELP_SECTIONS: &[HelpSection] = &[
 const EN_HELP_FOOTER: &[FooterHint] = &[
     FooterHint {
         key: "L",
-        label: "语言",
+        label: "Language",
     },
     FooterHint {
         key: "?",
@@ -354,7 +380,7 @@ const EN_HELP_SECTIONS: &[HelpSection] = &[
             "s  start/stop proxy",
             "R  restart proxy (twice)",
             "r  refresh page (incl. proxy IP)",
-            "L  language",
+            "L  language picker",
             "j/k or ↓↑  navigate/scroll; g/G or Home/End top/bottom",
         ],
     },
@@ -417,6 +443,362 @@ const EN_HELP_SECTIONS: &[HelpSection] = &[
         ],
     },
 ];
+const FA_HELP_FOOTER: &[FooterHint] = &[
+    FooterHint {
+        key: "L",
+        label: "زبان",
+    },
+    FooterHint {
+        key: "?",
+        label: "راهنما",
+    },
+    FooterHint {
+        key: "q",
+        label: "خروج از رابط",
+    },
+];
+const FA_HELP_SECTIONS: &[HelpSection] = &[
+    HelpSection {
+        title: "همگانی",
+        lines: &[
+            "q / Ctrl-C  خروج از رابط؛ daemon در حال اجرا می ماند",
+            "dfr stop  توقف daemon موقت؛ کاربران سرویس از systemctl/launchctl استفاده کنند",
+            "?  راهنما؛ ? یا Esc بازمی گردد",
+            "h / l یا ←/→  صفحه",
+            "s  شروع/توقف پروکسی",
+            "R  راه اندازی مجدد پروکسی (دو بار)",
+            "r  به روزرسانی صفحه فعلی (شامل IP پروکسی)",
+            "L  انتخاب زبان",
+            "j/k یا ↓↑  پیمایش؛ g/G یا Home/End ابتدا/انتها",
+        ],
+    },
+    HelpSection {
+        title: "نمای کلی",
+        lines: &["Enter  هنگام خطا به گزارش ها برو"],
+    },
+    HelpSection {
+        title: "گره ها",
+        lines: &[
+            "Enter  انتخاب گره (پس از شروع اعمال می شود)",
+            "a  انتخاب خودکار",
+            "n  مرتب سازی نام/پیش فرض",
+            "t  تست گره انتخاب شده",
+            "r  تست مجدد همه گره ها",
+        ],
+    },
+    HelpSection {
+        title: "اشتراک ها",
+        lines: &["n  افزودن", "e / Enter  ویرایش", "d  دو بار برای حذف"],
+    },
+    HelpSection {
+        title: "اتصال ها",
+        lines: &["j/k  مرور اتصال ها", "Enter  کپی مقصد"],
+    },
+    HelpSection {
+        title: "گزارش ها",
+        lines: &[
+            "j/k  پیمایش؛ انتها دنبال کردن را از سر می گیرد",
+            "f  کلید دنبال کردن",
+            "d  چرخه نمایش زمان (زمان/تاریخ و زمان/پنهان)",
+            "v  چرخه سطح",
+            "x  چرخه منبع (همه/برنامه/sing-box)",
+            "c  پاک کردن نما (فایل ها می مانند)",
+            "Enter  جزئیات (j/k، g/G)",
+        ],
+    },
+    HelpSection {
+        title: "تنظیمات",
+        lines: &[
+            "j/k  انتخاب",
+            "Enter  تغییر/ویرایش/کپی/باز کردن",
+            "اطلاعات sing-box: وضعیت؛ Enter باز کردن پنجره",
+            "پورت/DNS/URL تست نیاز به config.toml دارند؛ مسیرها فقط خواندنی",
+            "احراز محلی: نام کاربری و رمز هر دو تنظیم شوند",
+            "پنجره: Tab/↑↓ فیلد، ←/→ نشانگر، ▸ فیلد فعال",
+            "Esc  بستن پنجره",
+        ],
+    },
+    HelpSection {
+        title: "تنظیمات/sing-box",
+        lines: &[
+            "d  دانلود/به روزرسانی آخرین نسخه",
+            "b  تغییر به نسخه قبلی (دو بار)",
+            "گزارش sing-box فقط خواندنی است؛ config.toml را ویرایش و راه اندازی مجدد کنید",
+            "p  کپی مسیر",
+            "r  بازخوانی inbox",
+            "Enter  نصب مورد انتخاب شده",
+            "Esc  بازگشت",
+        ],
+    },
+];
+const RU_HELP_FOOTER: &[FooterHint] = &[
+    FooterHint {
+        key: "L",
+        label: "Язык",
+    },
+    FooterHint {
+        key: "?",
+        label: "справка",
+    },
+    FooterHint {
+        key: "q",
+        label: "выход",
+    },
+];
+const RU_HELP_SECTIONS: &[HelpSection] = &[
+    HelpSection {
+        title: "Общее",
+        lines: &[
+            "q / Ctrl-C  выход из интерфейса; daemon продолжает работать",
+            "dfr stop  остановить временный daemon; с сервисом — systemctl/launchctl",
+            "?  справка; ? или Esc — назад",
+            "h / l или ←/→  страница",
+            "s  запуск/остановка прокси",
+            "R  перезапуск прокси (дважды)",
+            "r  обновить страницу (включая IP прокси)",
+            "L  выбор языка",
+            "j/k или ↓↑  навигация; g/G или Home/End — начало/конец",
+        ],
+    },
+    HelpSection {
+        title: "Обзор",
+        lines: &["Enter  при ошибке перейти в журнал"],
+    },
+    HelpSection {
+        title: "Узлы",
+        lines: &[
+            "Enter  выбрать узел (применяется при запуске)",
+            "a  авто-выбор",
+            "n  сортировка имя/по умолчанию",
+            "t  проверить выбранный узел",
+            "r  проверить все узлы",
+        ],
+    },
+    HelpSection {
+        title: "Подписки",
+        lines: &[
+            "n  добавить",
+            "e / Enter  изменить",
+            "d  дважды для удаления",
+        ],
+    },
+    HelpSection {
+        title: "Соединения",
+        lines: &["j/k  просмотр соединений", "Enter  скопировать адрес"],
+    },
+    HelpSection {
+        title: "Журнал",
+        lines: &[
+            "j/k  прокрутка; внизу — снова следить",
+            "f  следить за журналом",
+            "d  цикл времени (время/дата-время/скрыто)",
+            "v  цикл уровня",
+            "x  цикл источника (все/приложение/sing-box)",
+            "c  очистить вид (файлы сохраняются)",
+            "Enter  подробности (j/k, g/G)",
+        ],
+    },
+    HelpSection {
+        title: "Настройки",
+        lines: &[
+            "j/k  выбор",
+            "Enter  переключить/изменить/скопировать/открыть",
+            "информация sing-box: статус; Enter открывает окно",
+            "Порт/DNS/тестовый URL — в config.toml; пути только для чтения",
+            "LAN-аутентификация: нужны и имя, и пароль",
+            "Окно: Tab/↑↓ поле, ←/→ курсор, ▸ активное",
+            "Esc  закрыть окно",
+        ],
+    },
+    HelpSection {
+        title: "Настройки/sing-box",
+        lines: &[
+            "d  скачать/обновить последнюю версию",
+            "b  переключить на предыдущую (дважды)",
+            "журнал sing-box только для чтения; измените config.toml и перезапустите",
+            "p  скопировать путь",
+            "r  пересканировать inbox",
+            "Enter  установить выбранный",
+            "Esc  назад",
+        ],
+    },
+];
+const AR_HELP_FOOTER: &[FooterHint] = &[
+    FooterHint {
+        key: "L",
+        label: "اللغة",
+    },
+    FooterHint {
+        key: "?",
+        label: "مساعدة",
+    },
+    FooterHint {
+        key: "q",
+        label: "خروج",
+    },
+];
+const AR_HELP_SECTIONS: &[HelpSection] = &[
+    HelpSection {
+        title: "عام",
+        lines: &[
+            "q / Ctrl-C  خروج من الواجهة؛ يبقى daemon يعمل",
+            "dfr stop  إيقاف daemon المؤقت؛ مستخدمو الخدمة يستخدمون systemctl/launchctl",
+            "?  مساعدة؛ ? أو Esc للعودة",
+            "h / l أو ←/→  صفحة",
+            "s  تشغيل/إيقاف الوكيل",
+            "R  إعادة تشغيل الوكيل (مرتين)",
+            "r  تحديث الصفحة (مع IP الوكيل)",
+            "L  اختيار اللغة",
+            "j/k أو ↓↑  تنقل؛ g/G أو Home/End البداية/النهاية",
+        ],
+    },
+    HelpSection {
+        title: "الرئيسية",
+        lines: &["Enter  الانتقال إلى السجلات عند وجود خطأ"],
+    },
+    HelpSection {
+        title: "العقد",
+        lines: &[
+            "Enter  اختيار العقدة (يُطبق عند التشغيل)",
+            "a  اختيار تلقائي",
+            "n  ترتيب الاسم/الافتراضي",
+            "t  اختبار العقدة المحددة",
+            "r  إعادة اختبار كل العقد",
+        ],
+    },
+    HelpSection {
+        title: "الاشتراكات",
+        lines: &["n  إضافة", "e / Enter  تعديل", "d  مرتان للحذف"],
+    },
+    HelpSection {
+        title: "الاتصالات",
+        lines: &["j/k  تصفح الاتصالات", "Enter  نسخ الوجهة"],
+    },
+    HelpSection {
+        title: "السجلات",
+        lines: &[
+            "j/k  تمرير؛ الأسفل يستأنف المتابعة",
+            "f  متابعة السجل",
+            "d  تبديل عرض الوقت (وقت/تاريخ ووقت/مخفي)",
+            "v  تبديل المستوى",
+            "x  تبديل المصدر (الكل/التطبيق/sing-box)",
+            "c  مسح العرض (تبقى الملفات)",
+            "Enter  التفاصيل (j/k، g/G)",
+        ],
+    },
+    HelpSection {
+        title: "الإعدادات",
+        lines: &[
+            "j/k  تحديد",
+            "Enter  تبديل/تعديل/نسخ/فتح",
+            "معلومات sing-box: الحالة؛ Enter يفتح النافذة",
+            "المنفذ/DNS/URL الاختبار في config.toml؛ المسارات للقراءة فقط",
+            "مصادقة LAN: عيّن الاسم وكلمة المرور معاً",
+            "النافذة: Tab/↑↓ حقل، ←/→ مؤشر، ▸ الحقل النشط",
+            "Esc  إغلاق النافذة",
+        ],
+    },
+    HelpSection {
+        title: "الإعدادات/sing-box",
+        lines: &[
+            "d  تنزيل/تحديث الأحدث",
+            "b  التبديل إلى السابق (مرتين)",
+            "سجل sing-box للقراءة فقط؛ عدّل config.toml ثم أعد التشغيل",
+            "p  نسخ المسار",
+            "r  إعادة فحص inbox",
+            "Enter  تثبيت المحدد",
+            "Esc  رجوع",
+        ],
+    },
+];
+const ES_HELP_FOOTER: &[FooterHint] = &[
+    FooterHint {
+        key: "L",
+        label: "Idioma",
+    },
+    FooterHint {
+        key: "?",
+        label: "ayuda",
+    },
+    FooterHint {
+        key: "q",
+        label: "salir",
+    },
+];
+const ES_HELP_SECTIONS: &[HelpSection] = &[
+    HelpSection {
+        title: "General",
+        lines: &[
+            "q / Ctrl-C  salir de la interfaz; el daemon sigue",
+            "dfr stop  detener el daemon temporal; con servicio usa systemctl/launchctl",
+            "?  ayuda; ? o Esc vuelve",
+            "h / l o ←/→  página",
+            "s  iniciar/detener proxy",
+            "R  reiniciar proxy (dos veces)",
+            "r  actualizar página (incluida IP del proxy)",
+            "L  selector de idioma",
+            "j/k o ↓↑  navegar; g/G o Home/End inicio/fin",
+        ],
+    },
+    HelpSection {
+        title: "Resumen",
+        lines: &["Enter  ir a Registros si hay error"],
+    },
+    HelpSection {
+        title: "Nodos",
+        lines: &[
+            "Enter  elegir nodo (se aplica al iniciar)",
+            "a  selección automática",
+            "n  orden por nombre/defecto",
+            "t  probar nodo seleccionado",
+            "r  reprobar todos los nodos",
+        ],
+    },
+    HelpSection {
+        title: "Suscripciones",
+        lines: &["n  añadir", "e / Enter  editar", "d  dos veces para borrar"],
+    },
+    HelpSection {
+        title: "Conexiones",
+        lines: &["j/k  explorar conexiones", "Enter  copiar destino"],
+    },
+    HelpSection {
+        title: "Registros",
+        lines: &[
+            "j/k  desplazar; abajo reanuda el seguimiento",
+            "f  seguir registro",
+            "d  ciclo de hora (hora/fecha y hora/oculta)",
+            "v  ciclo de nivel",
+            "x  ciclo de origen (todo/app/sing-box)",
+            "c  limpiar vista (los archivos se conservan)",
+            "Enter  detalle (j/k, g/G)",
+        ],
+    },
+    HelpSection {
+        title: "Ajustes",
+        lines: &[
+            "j/k  seleccionar",
+            "Enter  alternar/editar/copiar/abrir",
+            "info de sing-box: estado; Enter abre la ventana",
+            "Puerto/DNS/URL de prueba en config.toml; rutas de solo lectura",
+            "Auth LAN: define usuario y contraseña",
+            "Ventana: Tab/↑↓ campo, ←/→ cursor, ▸ activo",
+            "Esc  cerrar ventana",
+        ],
+    },
+    HelpSection {
+        title: "Ajustes/sing-box",
+        lines: &[
+            "d  descargar/actualizar la última",
+            "b  cambiar a la anterior (dos veces)",
+            "el registro de sing-box es de solo lectura; edita config.toml y reinicia",
+            "p  copiar ruta",
+            "r  reescanear inbox",
+            "Enter  instalar el seleccionado",
+            "Esc  atrás",
+        ],
+    },
+];
 
 include!(concat!(env!("OUT_DIR"), "/i18n_gen.rs"));
 
@@ -431,15 +813,30 @@ mod tests {
     }
 
     #[test]
-    fn toggle_has_both_languages() {
-        assert_eq!(Lang::Zh.toggle(), Lang::En);
-        assert_eq!(Lang::En.toggle(), Lang::Zh);
+    fn every_language_has_distinct_native_label_and_text() {
+        let mut labels = std::collections::HashSet::new();
+        for lang in Lang::ALL {
+            assert!(labels.insert(lang.label()), "{lang:?}");
+            assert!(!lang.text().logs_title.is_empty(), "{lang:?}");
+        }
+        assert_eq!(labels.len(), Lang::ALL.len());
         assert_ne!(Lang::Zh.text().logs_title, Lang::En.text().logs_title);
     }
 
     #[test]
+    fn language_indices_match_all_order() {
+        for (index, lang) in Lang::ALL.iter().enumerate() {
+            assert_eq!(lang.index(), index);
+        }
+    }
+
+    #[test]
     fn help_documents_the_log_source_cycle() {
-        for (lang, needle) in [(Lang::Zh, "切换来源"), (Lang::En, "cycle source")] {
+        for lang in [Lang::Zh, Lang::En] {
+            let needle = match lang {
+                Lang::Zh => "切换来源",
+                _ => "cycle source",
+            };
             assert!(
                 lang.text()
                     .help_sections
@@ -460,12 +857,17 @@ mod tests {
             Lang::En.running_with_uptime("Running", "01:02:03"),
             "Running (01:02:03)"
         );
+        assert_eq!(
+            Lang::Ar.running_with_uptime("قيد التشغيل", "01:02:03"),
+            "قيد التشغيل (01:02:03)"
+        );
     }
 
     #[test]
     fn every_text_field_is_non_empty() {
-        for text in [&ZH, &EN] {
+        for text in Lang::ALL.iter().map(|lang| lang.text()) {
             assert!(!text.app_title.is_empty());
+            assert!(!text.language_hint.is_empty());
             assert!(!text.setup_install_hint.is_empty());
             assert!(!text.setup_current_version.is_empty());
             assert!(!text.setup_latest_version.is_empty());
@@ -488,25 +890,34 @@ mod tests {
     }
 
     #[test]
-    fn english_help_sections_have_no_chinese() {
+    fn non_chinese_help_sections_have_no_chinese() {
         fn has_cjk(value: &str) -> bool {
             value
                 .chars()
                 .any(|c| matches!(c, '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'))
         }
-        let text = Lang::En.text();
-        assert!(text.help_sections.iter().all(|section| {
-            !has_cjk(section.title) && section.lines.iter().all(|line| !has_cjk(line))
-        }));
+        for lang in Lang::ALL {
+            if lang == Lang::Zh {
+                continue;
+            }
+            let text = lang.text();
+            assert!(
+                text.help_sections.iter().all(|section| {
+                    !has_cjk(section.title) && section.lines.iter().all(|line| !has_cjk(line))
+                }),
+                "{lang:?}"
+            );
+        }
     }
 
     #[test]
     fn edit_form_hint_mentions_navigation_and_save() {
-        for text in [&ZH, &EN] {
-            assert!(text.edit_form_hint.contains("←/→"));
-            assert!(text.edit_form_hint.contains("Enter"));
-            assert!(text.settings_keywords_hint.contains("←/→"));
-            assert!(text.settings_keywords_hint.contains("Enter"));
+        for lang in Lang::ALL {
+            let text = lang.text();
+            assert!(text.edit_form_hint.contains("←/→"), "{lang:?}");
+            assert!(text.edit_form_hint.contains("Enter"), "{lang:?}");
+            assert!(text.settings_keywords_hint.contains("←/→"), "{lang:?}");
+            assert!(text.settings_keywords_hint.contains("Enter"), "{lang:?}");
         }
     }
 }
