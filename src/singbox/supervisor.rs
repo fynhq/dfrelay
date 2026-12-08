@@ -191,7 +191,7 @@ fn process_start_time(pid: u32) -> Option<(u64, u64)> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn process_start_time(pid: u32) -> Option<(u64, u64)> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let end = stat.rfind(')')?;

@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use std::process::{Command, Output, Stdio};
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use std::sync::mpsc;
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
