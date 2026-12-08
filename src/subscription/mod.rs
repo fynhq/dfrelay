@@ -9,15 +9,15 @@ pub mod parse_uri;
 #[cfg(test)]
 mod corpus_tests;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use jiff::ZonedDateTime;
 use serde::{Deserialize, Serialize};
 
 use crate::config::SubscriptionConfig;
 use detect::detect_and_parse;
-use fetch::fetch_subscription;
-pub use fetch::FetchOptions;
+use fetch::{fetch_subscription, FetchError};
+pub use fetch::{FetchOptions, ProxyFallback};
 use model::Node;
 
 pub const MAX_NODES_PER_SOURCE: usize = 2000;
@@ -41,6 +41,37 @@ pub(crate) fn push_limited<T>(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionErrorKind {
+    #[default]
+    Other,
+    Network,
+    Dns,
+    Auth,
+    NotFound,
+    RateLimited,
+    Server,
+    Format,
+    Redirect,
+}
+
+impl SubscriptionErrorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Other => "other",
+            Self::Network => "network",
+            Self::Dns => "dns",
+            Self::Auth => "auth",
+            Self::NotFound => "not_found",
+            Self::RateLimited => "rate_limited",
+            Self::Server => "server",
+            Self::Format => "format",
+            Self::Redirect => "redirect",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubscriptionRuntime {
     pub config: SubscriptionConfig,
@@ -48,8 +79,16 @@ pub struct SubscriptionRuntime {
     pub source_url_hash: Option<String>,
     pub nodes: Vec<Node>,
     pub unsupported_count: usize,
+    #[serde(default)]
+    pub unsupported_reasons: BTreeMap<String, usize>,
     pub last_updated: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub error_kind: Option<SubscriptionErrorKind>,
+    #[serde(default)]
+    pub retry_after_secs: Option<u64>,
+    #[serde(default)]
+    pub fetched_via_proxy: bool,
     pub stale: bool,
 }
 
@@ -59,7 +98,7 @@ pub async fn refresh_one(
     previous: Option<&SubscriptionRuntime>,
 ) -> SubscriptionRuntime {
     match fetch_subscription(&config.url, options).await {
-        Ok(body) => match detect_and_parse(&body, &config.name) {
+        Ok(fetched) => match detect_and_parse(&fetched.body, &config.name) {
             Ok(outcome) if outcome.nodes.is_empty() => {
                 let error = if outcome.unsupported.is_empty() {
                     "subscription contains no usable nodes".to_string()
@@ -69,24 +108,35 @@ pub async fn refresh_one(
                         outcome.unsupported.len()
                     )
                 };
-                failed_runtime(config, previous, error)
+                failed_runtime(config, previous, error, SubscriptionErrorKind::Format, None)
             }
-            Ok(outcome) => SubscriptionRuntime {
-                source_url_hash: Some(cache::url_hash(&config.url)),
-                config,
-                nodes: outcome.nodes,
-                unsupported_count: outcome.unsupported.len(),
-                last_updated: Some(
-                    ZonedDateTime::now()
-                        .strftime("%Y-%m-%d %H:%M:%S")
-                        .to_string(),
-                ),
-                error: None,
-                stale: false,
-            },
-            Err(err) => failed_runtime(config, previous, err),
+            Ok(outcome) => {
+                let unsupported_reasons = summarize_unsupported(&outcome.unsupported);
+                SubscriptionRuntime {
+                    source_url_hash: Some(cache::url_hash(&config.url)),
+                    config,
+                    nodes: outcome.nodes,
+                    unsupported_count: outcome.unsupported.len(),
+                    unsupported_reasons,
+                    last_updated: Some(
+                        ZonedDateTime::now()
+                            .strftime("%Y-%m-%d %H:%M:%S")
+                            .to_string(),
+                    ),
+                    error: None,
+                    error_kind: None,
+                    retry_after_secs: None,
+                    fetched_via_proxy: fetched.via_proxy,
+                    stale: false,
+                }
+            }
+            Err(err) => failed_runtime(config, previous, err, SubscriptionErrorKind::Format, None),
         },
-        Err(err) => failed_runtime(config, previous, err.to_string()),
+        Err(err) => {
+            let retry_after_secs = err.retry_after_secs();
+            let kind = fetch_error_kind(&err);
+            failed_runtime(config, previous, err.to_string(), kind, retry_after_secs)
+        }
     }
 }
 
@@ -94,6 +144,8 @@ fn failed_runtime(
     config: SubscriptionConfig,
     previous: Option<&SubscriptionRuntime>,
     error: String,
+    error_kind: SubscriptionErrorKind,
+    retry_after_secs: Option<u64>,
 ) -> SubscriptionRuntime {
     match previous.filter(|runtime| !runtime.nodes.is_empty()) {
         Some(previous) => {
@@ -108,8 +160,12 @@ fn failed_runtime(
                 source_url_hash,
                 nodes,
                 unsupported_count: previous.unsupported_count,
+                unsupported_reasons: previous.unsupported_reasons.clone(),
                 last_updated: previous.last_updated.clone(),
                 error: Some(error),
+                error_kind: Some(error_kind),
+                retry_after_secs,
+                fetched_via_proxy: false,
                 stale: true,
             }
         }
@@ -118,11 +174,63 @@ fn failed_runtime(
             source_url_hash: None,
             nodes: Vec::new(),
             unsupported_count: 0,
+            unsupported_reasons: BTreeMap::new(),
             last_updated: None,
             error: Some(error),
+            error_kind: Some(error_kind),
+            retry_after_secs,
+            fetched_via_proxy: false,
             stale: false,
         },
     }
+}
+
+fn fetch_error_kind(err: &FetchError) -> SubscriptionErrorKind {
+    match err {
+        FetchError::Http { status, .. } => match *status {
+            401 | 403 => SubscriptionErrorKind::Auth,
+            404 | 410 => SubscriptionErrorKind::NotFound,
+            429 => SubscriptionErrorKind::RateLimited,
+            500..=599 => SubscriptionErrorKind::Server,
+            _ => SubscriptionErrorKind::Other,
+        },
+        FetchError::Resolve(_) => SubscriptionErrorKind::Dns,
+        FetchError::Request(_) => SubscriptionErrorKind::Network,
+        FetchError::BlockedRedirect | FetchError::InsecureRedirect => {
+            SubscriptionErrorKind::Redirect
+        }
+        FetchError::Empty | FetchError::TooLarge | FetchError::InvalidUrl => {
+            SubscriptionErrorKind::Format
+        }
+    }
+}
+
+fn summarize_unsupported(unsupported: &[detect::UnsupportedNode]) -> BTreeMap<String, usize> {
+    let mut summary = BTreeMap::new();
+    for item in unsupported {
+        let reason = item.reason.to_ascii_lowercase();
+        let category = if reason.contains("protocol") {
+            "protocol"
+        } else if reason.contains("transport") || reason.contains("obfs") {
+            "transport"
+        } else if reason.contains("uuid")
+            || reason.contains("password")
+            || reason.contains("authentication")
+            || reason.contains("credential")
+        {
+            "credentials"
+        } else if reason.contains("tls")
+            || reason.contains("reality")
+            || reason.contains("public")
+            || reason.contains("fingerprint")
+        {
+            "tls"
+        } else {
+            "other"
+        };
+        *summary.entry(category.to_string()).or_insert(0) += 1;
+    }
+    summary
 }
 
 pub(crate) fn rename_source(nodes: &mut [Node], name: &str) {
@@ -174,6 +282,8 @@ pub async fn refresh_all(
                         config,
                         old,
                         format!("refresh task failed: {message}"),
+                        SubscriptionErrorKind::Other,
+                        None,
                     ));
                 }
                 Err(_) => {}
@@ -190,6 +300,8 @@ pub async fn refresh_all(
                 config,
                 old,
                 "refresh task did not complete".to_string(),
+                SubscriptionErrorKind::Other,
+                None,
             ));
         }
     }
@@ -252,8 +364,12 @@ mod tests {
             source_url_hash: Some(cache::url_hash("https://example.com/sub")),
             nodes,
             unsupported_count: 0,
+            unsupported_reasons: BTreeMap::new(),
             last_updated: None,
             error: None,
+            error_kind: None,
+            retry_after_secs: None,
+            fetched_via_proxy: false,
             stale: false,
         }
     }
@@ -294,7 +410,13 @@ mod tests {
 
         let mut new_config = previous.config.clone();
         new_config.url = "https://example.com/new".to_string();
-        let failed = failed_runtime(new_config.clone(), Some(&previous), "timeout".to_string());
+        let failed = failed_runtime(
+            new_config.clone(),
+            Some(&previous),
+            "timeout".to_string(),
+            SubscriptionErrorKind::Network,
+            None,
+        );
 
         assert_eq!(failed.nodes.len(), 1);
         assert_eq!(failed.source_url_hash, Some(cache::url_hash(old_url)));
@@ -311,12 +433,20 @@ mod tests {
             previous.config.clone(),
             Some(&previous),
             "timeout".to_string(),
+            SubscriptionErrorKind::Network,
+            None,
         );
         assert_eq!(failed.nodes.len(), 1);
         assert!(failed.stale);
         assert_eq!(failed.error.as_deref(), Some("timeout"));
 
-        let first_failure = failed_runtime(previous.config.clone(), None, "timeout".to_string());
+        let first_failure = failed_runtime(
+            previous.config.clone(),
+            None,
+            "timeout".to_string(),
+            SubscriptionErrorKind::Network,
+            None,
+        );
         assert!(first_failure.nodes.is_empty());
         assert!(!first_failure.stale);
     }
@@ -326,7 +456,13 @@ mod tests {
         let previous = runtime(vec![node("A", "same")]);
         let mut new_config = previous.config.clone();
         new_config.name = "renamed".to_string();
-        let failed = failed_runtime(new_config, Some(&previous), "timeout".to_string());
+        let failed = failed_runtime(
+            new_config,
+            Some(&previous),
+            "timeout".to_string(),
+            SubscriptionErrorKind::Network,
+            None,
+        );
         assert_eq!(failed.nodes[0].source, "renamed");
         assert_eq!(failed.nodes[0].tag, previous.nodes[0].tag);
     }

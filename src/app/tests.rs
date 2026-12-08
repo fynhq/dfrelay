@@ -63,6 +63,18 @@ fn set_runtime_topology(app: &mut App, tags: &[&str], auto_tags: &[&str]) {
     app.proxy_runtime.topology.auto_tags = auto_tags.iter().map(|tag| (*tag).to_string()).collect();
 }
 
+fn set_latest_subscription_nodes(app: &mut App, nodes: Vec<Node>) {
+    let config = SubscriptionConfig {
+        id: "latest".to_string(),
+        name: "latest".to_string(),
+        url: "https://example.com/latest".to_string(),
+        enabled: true,
+    };
+    let mut runtime = empty_runtime(config);
+    runtime.nodes = nodes;
+    app.subscription_state.subscriptions = vec![runtime];
+}
+
 fn node(name: &str) -> Node {
     Node::new(
         name.to_string(),
@@ -1070,7 +1082,7 @@ async fn status_request_reports_mode_and_proxy_state() {
 }
 
 #[tokio::test]
-async fn restart_backoff_pauses_after_five_failures() {
+async fn restart_backoff_keeps_retrying_at_a_low_frequency() {
     let (mut app, _dir) = test_app().await;
     for _ in 0..MAX_RESTART_ATTEMPTS {
         app.schedule_restart();
@@ -1078,11 +1090,271 @@ async fn restart_backoff_pauses_after_five_failures() {
     }
     assert_eq!(app.proxy_runtime.restart_attempts, MAX_RESTART_ATTEMPTS);
     app.schedule_restart();
-    assert!(app.proxy_runtime.restart_at.is_none());
+    assert!(app.proxy_runtime.restart_at.is_some());
+    assert!(app.proxy_runtime.restart_attempts > MAX_RESTART_ATTEMPTS);
     assert_eq!(
         app.ui_state.message.as_deref(),
-        Some(app.text().msg_restart_paused)
+        Some(app.text().msg_restart_degraded)
     );
+}
+
+#[tokio::test]
+async fn safe_fallback_keeps_the_current_security_settings() {
+    let (mut app, _dir) = test_app().await;
+    app.config.allow_lan = true;
+    app.metrics_state.nodes = vec![tagged_node("old", "n-old")];
+    let previous = app.current_start_plan();
+    app.proxy_runtime.last_running_plan = Some(previous);
+    app.config.allow_lan = false;
+    app.metrics_state.nodes = vec![tagged_node("new", "n-new")];
+    let desired = app.current_start_plan();
+
+    let fallback = app.safe_fallback_plan(&desired).unwrap();
+    assert_eq!(fallback.nodes[0].tag, "n-old");
+    assert!(!fallback.config.allow_lan);
+    assert_eq!(fallback.binary_identity, desired.binary_identity);
+}
+
+#[tokio::test]
+async fn failed_startup_lkg_falls_back_to_the_latest_fetched_nodes() {
+    let (mut app, _dir) = test_app().await;
+    let subscription = SubscriptionConfig {
+        id: "s-1".to_string(),
+        name: "airport".to_string(),
+        url: "https://example.com/sub".to_string(),
+        enabled: true,
+    };
+    app.config.subscriptions.push(subscription.clone());
+    let mut latest = empty_runtime(subscription);
+    latest.nodes = vec![tagged_node("latest", "n-latest")];
+    app.subscription_state.subscriptions = vec![latest];
+    app.metrics_state.nodes = vec![tagged_node("lkg", "n-lkg")];
+    app.startup_lkg_active = true;
+    set_runtime_topology(&mut app, &["n-lkg"], &["n-lkg"]);
+    app.note_subscription_apply();
+    let pending = app
+        .subscription_state
+        .pending_refresh_apply
+        .as_ref()
+        .expect("LKG must be compared with the latest fetched nodes");
+    assert_eq!((pending.diff.added, pending.diff.removed), (1, 1));
+
+    assert!(app.promote_latest_cache_after_lkg_failure());
+    assert_eq!(app.metrics_state.nodes[0].tag, "n-latest");
+    assert!(!app.startup_lkg_active);
+    assert!(!app.promote_latest_cache_after_lkg_failure());
+}
+
+#[tokio::test]
+async fn subscription_anomaly_is_held_until_the_second_result() {
+    let (mut app, _dir) = test_app().await;
+    let subscription = SubscriptionConfig {
+        id: "s-1".to_string(),
+        name: "airport".to_string(),
+        url: "https://example.com/sub".to_string(),
+        enabled: true,
+    };
+    app.config.subscriptions.push(subscription.clone());
+    let mut previous = empty_runtime(subscription.clone());
+    previous.nodes = (0..10)
+        .map(|index| tagged_node(&format!("old{index}"), &format!("n-old{index}")))
+        .collect();
+    app.subscription_state.subscriptions = vec![previous];
+    let mut candidate = empty_runtime(subscription);
+    candidate.nodes = vec![tagged_node("new", "n-new")];
+
+    app.config.subscription_refresh_hours = 1;
+    app.subscription_state.last_subscription_refresh =
+        Some(Instant::now() - Duration::from_secs(2 * 3600));
+    assert!(app.handle_suspicious_subscription_result(std::slice::from_ref(&candidate), true));
+    assert!(app.subscription_state.suspect_refresh.is_some());
+    assert!(!app.subscription_refresh_due());
+    assert!(app.handle_suspicious_subscription_result(std::slice::from_ref(&candidate), false));
+    assert!(app.subscription_state.suspect_refresh.is_some());
+    assert!(!app.handle_suspicious_subscription_result(std::slice::from_ref(&candidate), true));
+    assert!(app.subscription_state.suspect_refresh.is_none());
+}
+
+#[tokio::test]
+async fn subscription_anomaly_confirmation_requires_the_same_sources() {
+    let (mut app, _dir) = test_app().await;
+    let config = |id: &str| SubscriptionConfig {
+        id: id.to_string(),
+        name: id.to_string(),
+        url: format!("https://example.com/{id}"),
+        enabled: true,
+    };
+    app.config.subscriptions = vec![config("a"), config("b")];
+    let previous = app
+        .config
+        .subscriptions
+        .iter()
+        .cloned()
+        .map(|config| {
+            let mut runtime = empty_runtime(config);
+            runtime.nodes = (0..10)
+                .map(|index| {
+                    tagged_node(
+                        &format!("{}-{index}", runtime.config.id),
+                        &format!("n-{}-{index}", runtime.config.id),
+                    )
+                })
+                .collect();
+            runtime
+        })
+        .collect::<Vec<_>>();
+    app.subscription_state.subscriptions = previous;
+
+    fn candidate(configs: &[SubscriptionConfig], source: &str) -> Vec<SubscriptionRuntime> {
+        configs
+            .iter()
+            .cloned()
+            .map(|config| {
+                let mut runtime = empty_runtime(config);
+                let count = if runtime.config.id == source { 1 } else { 10 };
+                runtime.nodes = (0..count)
+                    .map(|index| {
+                        tagged_node(
+                            &format!("{}-{index}", runtime.config.id),
+                            &format!("n-{}-{index}", runtime.config.id),
+                        )
+                    })
+                    .collect();
+                runtime
+            })
+            .collect()
+    }
+
+    assert!(
+        app.handle_suspicious_subscription_result(&candidate(&app.config.subscriptions, "a"), true)
+    );
+    assert!(
+        app.handle_suspicious_subscription_result(&candidate(&app.config.subscriptions, "b"), true)
+    );
+    assert!(app.subscription_state.suspect_refresh.is_some());
+    assert!(!app
+        .handle_suspicious_subscription_result(&candidate(&app.config.subscriptions, "b"), true));
+    assert!(app.subscription_state.suspect_refresh.is_none());
+}
+
+#[tokio::test]
+async fn subscription_anomaly_guard_yields_to_a_failed_data_plane() {
+    let (mut app, _dir) = test_app().await;
+    let subscription = SubscriptionConfig {
+        id: "s-1".to_string(),
+        name: "airport".to_string(),
+        url: "https://example.com/sub".to_string(),
+        enabled: true,
+    };
+    app.config.subscriptions.push(subscription.clone());
+    let mut previous = empty_runtime(subscription.clone());
+    previous.nodes = (0..10)
+        .map(|index| tagged_node(&format!("old{index}"), &format!("n-old{index}")))
+        .collect();
+    app.subscription_state.subscriptions = vec![previous];
+    app.proxy_runtime.status = ProxyStatus::Running;
+    app.health.no_node_level = 1;
+    let mut candidate = empty_runtime(subscription);
+    candidate.nodes = vec![tagged_node("new", "n-new")];
+
+    assert!(!app.handle_suspicious_subscription_result(std::slice::from_ref(&candidate), true));
+    assert!(app.subscription_state.suspect_refresh.is_none());
+}
+
+#[tokio::test]
+async fn emergency_all_requires_a_failed_verified_plan_and_clears_on_a_match() {
+    let (mut app, _dir) = test_app().await;
+    app.metrics_state.nodes = vec![tagged_node("Japan 1", "n-jp")];
+    app.config.keywords_include = vec!["Hong Kong".to_string()];
+    app.proxy_runtime.status = ProxyStatus::Failed;
+    app.last_good.loaded = true;
+
+    assert!(app.maybe_enable_emergency_all("test"));
+    assert!(app.selection_state.emergency_all);
+    assert_eq!(app.auto_candidate_tags(), vec!["n-jp".to_string()]);
+
+    app.config.keywords_include = vec!["Japan".to_string()];
+    app.clear_emergency_all_if_matched();
+    assert!(!app.selection_state.emergency_all);
+}
+
+#[tokio::test]
+async fn auto_start_uses_emergency_all_after_a_verified_plan_lost_its_candidates() {
+    let (mut app, _dir) = test_app().await;
+    app.metrics_state.nodes = vec![tagged_node("Japan 1", "n-jp")];
+    app.config.keywords_include = vec!["Hong Kong".to_string()];
+    app.last_good.loaded = true;
+
+    app.handle_start_request(None);
+
+    assert!(app.selection_state.emergency_all);
+    assert!(!app.selection_state.pending_auto_start);
+}
+
+#[tokio::test]
+async fn subscription_retry_honors_retry_after_and_auth_backoff() {
+    let (mut app, _dir) = test_app().await;
+    app.config.subscriptions.push(SubscriptionConfig {
+        id: "s-1".to_string(),
+        name: "test".to_string(),
+        url: "https://example.com/sub".to_string(),
+        enabled: true,
+    });
+    let mut runtime = empty_runtime(app.config.subscriptions[0].clone());
+    runtime.error = Some("HTTP 429".to_string());
+    runtime.error_kind = Some(subscription::SubscriptionErrorKind::RateLimited);
+    runtime.retry_after_secs = Some(120 * 60);
+    app.subscription_state.subscriptions = vec![runtime.clone()];
+    app.schedule_subscription_retry();
+    let retry = app
+        .subscription_state
+        .subscription_refresh_retry_at
+        .unwrap()
+        .saturating_duration_since(Instant::now());
+    assert!(retry >= Duration::from_secs(119 * 60));
+
+    runtime.retry_after_secs = Some(12 * 3600);
+    app.subscription_state.subscriptions = vec![runtime.clone()];
+    app.schedule_subscription_retry();
+    let retry = app
+        .subscription_state
+        .subscription_refresh_retry_at
+        .unwrap()
+        .saturating_duration_since(Instant::now());
+    assert!(retry >= Duration::from_secs(11 * 3600));
+
+    let mut runtime = empty_runtime(app.config.subscriptions[0].clone());
+    runtime.error = Some("HTTP 401".to_string());
+    runtime.error_kind = Some(subscription::SubscriptionErrorKind::Auth);
+    app.subscription_state.subscriptions = vec![runtime];
+    app.subscription_state.subscription_refresh_backoff = Duration::from_secs(5 * 60);
+    app.schedule_subscription_retry();
+    let retry = app
+        .subscription_state
+        .subscription_refresh_retry_at
+        .unwrap()
+        .saturating_duration_since(Instant::now());
+    assert!(retry >= Duration::from_secs(59 * 60));
+}
+
+#[tokio::test]
+async fn system_resume_wakes_retries_and_probes() {
+    let (mut app, _dir) = test_app().await;
+    app.proxy_runtime.status = ProxyStatus::Failed;
+    app.proxy_runtime.restart_at = Some(Instant::now() + Duration::from_secs(3600));
+    app.health.pause_until = Some(Instant::now() + Duration::from_secs(3600));
+    app.last_wall_tick = jiff::Timestamp::now()
+        .checked_sub(jiff::SignedDuration::from_mins(10))
+        .unwrap();
+
+    assert!(app.handle_system_resume());
+    assert!(app.health.last_probe.is_none());
+    assert!(app.health.pause_until.is_none());
+    assert!(app
+        .proxy_runtime
+        .restart_at
+        .is_some_and(|at| at <= Instant::now() + Duration::from_secs(1)));
+    assert!(!app.handle_system_resume());
 }
 
 #[tokio::test]
@@ -1354,7 +1626,9 @@ async fn invalidating_health_tasks_clears_degraded_timestamp() {
 async fn subscription_apply_tracks_tag_diff_and_clears_when_unchanged() {
     let (mut app, _dir) = test_app().await;
     app.config.keywords_exclude = vec!["B".to_string()];
-    app.metrics_state.nodes = vec![tagged_node("A", "n1"), tagged_node("B", "n2")];
+    let nodes = vec![tagged_node("A", "n1"), tagged_node("B", "n2")];
+    app.metrics_state.nodes = nodes.clone();
+    set_latest_subscription_nodes(&mut app, nodes);
     set_runtime_topology(&mut app, &["n1"], &["n1"]);
     app.note_subscription_apply();
     let pending = app
@@ -1366,6 +1640,7 @@ async fn subscription_apply_tracks_tag_diff_and_clears_when_unchanged() {
     assert!(!pending.diff.auto_changed);
 
     app.metrics_state.nodes = vec![tagged_node("A", "n1")];
+    set_latest_subscription_nodes(&mut app, vec![tagged_node("A", "n1")]);
     app.note_subscription_apply();
     assert!(app.subscription_state.pending_refresh_apply.is_none());
 }
@@ -1374,7 +1649,9 @@ async fn subscription_apply_tracks_tag_diff_and_clears_when_unchanged() {
 async fn auto_candidate_change_triggers_apply_even_when_tags_match() {
     let (mut app, _dir) = test_app().await;
     app.config.keywords_include = vec!["香港".to_string()];
-    app.metrics_state.nodes = vec![tagged_node("香港 A", "n1"), tagged_node("日本 B", "n2")];
+    let nodes = vec![tagged_node("香港 A", "n1"), tagged_node("日本 B", "n2")];
+    app.metrics_state.nodes = nodes.clone();
+    set_latest_subscription_nodes(&mut app, nodes);
     set_runtime_topology(&mut app, &["n1", "n2"], &["n1", "n2"]);
 
     app.note_subscription_apply();
@@ -1391,6 +1668,7 @@ async fn auto_candidate_change_triggers_apply_even_when_tags_match() {
 async fn unchanged_subscription_refresh_skips_the_restart() {
     let (mut app, _dir) = test_app().await;
     app.metrics_state.nodes = vec![tagged_node("A", "n1")];
+    set_latest_subscription_nodes(&mut app, vec![tagged_node("A", "n1")]);
     set_runtime_topology(&mut app, &["n1"], &["n1"]);
     app.subscription_state.pending_restart_subscription = Some("s-1".to_string());
     app.restart_after_pending_subscription();
@@ -1405,6 +1683,7 @@ async fn unchanged_subscription_refresh_skips_the_restart() {
 async fn reconcile_clears_the_pending_apply_after_a_matching_start() {
     let (mut app, _dir) = test_app().await;
     app.metrics_state.nodes = vec![tagged_node("A", "n1")];
+    set_latest_subscription_nodes(&mut app, vec![tagged_node("A", "n1")]);
     set_runtime_topology(&mut app, &["n1"], &["n1"]);
     app.subscription_state.pending_refresh_apply = Some(PendingRefreshApply {
         diff: SubscriptionDiff {
@@ -1423,6 +1702,7 @@ async fn reconcile_clears_the_pending_apply_after_a_matching_start() {
 async fn pending_apply_is_dropped_when_the_proxy_is_not_running() {
     let (mut app, _dir) = test_app().await;
     app.metrics_state.nodes = vec![tagged_node("A", "n1")];
+    set_latest_subscription_nodes(&mut app, vec![tagged_node("A", "n1")]);
     set_runtime_topology(&mut app, &["n1", "n2"], &["n1"]);
     app.note_subscription_apply();
     assert!(app.subscription_state.pending_refresh_apply.is_some());
@@ -2572,14 +2852,33 @@ async fn app_starts_and_stops_a_fake_sing_box() {
     let script = r#"#!/bin/sh
 if [ "$1" = version ]; then echo "sing-box version 1.14.4"; exit 0; fi
 if [ "$1" = check ]; then exit 0; fi
-exec python3 -c 'import json,socket,sys,time
+exec python3 -c 'import json,socket,sys,threading,time
 c=json.load(open(sys.argv[1]))
 p=[i["listen_port"] for i in c["inbounds"] if i["type"]=="mixed"][0]
-s=socket.socket()
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("127.0.0.1", p))
-s.listen(16)
-time.sleep(30)' "$3"
+clash=int(c["experimental"]["clash_api"]["external_controller"].split(":")[-1])
+def serve(port, handler):
+ s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+ s.bind(("127.0.0.1", port)); s.listen(32)
+ def loop():
+  while True:
+   conn,_=s.accept(); threading.Thread(target=handler,args=(conn,),daemon=True).start()
+ threading.Thread(target=loop,daemon=True).start()
+def mixed(conn):
+ try:
+  data=conn.recv(8192)
+  if data.startswith(b"CONNECT"):
+   conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+  else:
+   conn.sendall(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+ except OSError: pass
+ finally: conn.close()
+def api(conn):
+ try:
+  conn.recv(8192); body=b"{\"proxies\":{}}"
+  conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "+str(len(body)).encode()+b"\r\n\r\n"+body)
+ except OSError: pass
+ finally: conn.close()
+serve(p,mixed); serve(clash,api); time.sleep(30)' "$3"
 "#;
     let binary = app.paths.binary();
     std::fs::write(&binary, script).unwrap();

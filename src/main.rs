@@ -37,7 +37,7 @@ use i18n::Lang;
 use logging::{LogLevel, Logger};
 use service::{ServiceAction, ServiceError, ServiceIdentity, ServiceMarkerState, ServiceReport};
 use state::ProxyStatus;
-use view::DaemonStatus;
+use view::{DaemonStatus, DataPlaneStatus};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -66,7 +66,11 @@ enum Command {
     /// Restart the daemon and proxy in the background.
     Restart,
     /// Show daemon and proxy status.
-    Status,
+    Status {
+        /// Emit a stable machine-readable status document.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run the daemon in the foreground for systemd/launchd.
     Serve,
     /// Manage the service marker left by a service-managed daemon.
@@ -87,7 +91,7 @@ enum RuntimeCommand {
     Start,
     Stop,
     Restart,
-    Status,
+    Status { json: bool },
     Serve,
 }
 
@@ -97,7 +101,7 @@ impl Command {
             Command::Start => Some(RuntimeCommand::Start),
             Command::Stop => Some(RuntimeCommand::Stop),
             Command::Restart => Some(RuntimeCommand::Restart),
-            Command::Status => Some(RuntimeCommand::Status),
+            Command::Status { json } => Some(RuntimeCommand::Status { json }),
             Command::Serve => Some(RuntimeCommand::Serve),
             Command::Service { .. } => None,
         }
@@ -141,7 +145,7 @@ async fn run_with_config(
         Some(RuntimeCommand::Start) => return start_daemon(&cli, &paths).await,
         Some(RuntimeCommand::Stop) => return stop_daemon(&paths).await,
         Some(RuntimeCommand::Restart) => return restart_daemon(&cli, &paths).await,
-        Some(RuntimeCommand::Status) => return print_status(&paths).await,
+        Some(RuntimeCommand::Status { json }) => return print_status(&paths, json).await,
         Some(RuntimeCommand::Serve) => return serve(config, paths, logger).await,
         None => {}
     }
@@ -429,43 +433,81 @@ fn service_identity(marker: ServiceMarkerState) -> anyhow::Result<service::Servi
     }
 }
 
-async fn print_status(paths: &Paths) -> anyhow::Result<()> {
+fn status_exit_code(status: &DaemonStatus) -> i32 {
+    match status.data_plane {
+        DataPlaneStatus::Ok => 0,
+        DataPlaneStatus::Down => 3,
+        DataPlaneStatus::Unverified | DataPlaneStatus::Failed | DataPlaneStatus::Unknown => 4,
+    }
+}
+
+async fn print_status(paths: &Paths, json: bool) -> anyhow::Result<()> {
     let socket = paths.control_socket();
     if !ipc::daemon_is_running(&socket).await {
-        println!("DFRelay daemon: not running");
-        return Ok(());
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "schema_version": view::status_schema_version(),
+                    "daemon_running": false,
+                    "proxy": "Stopped",
+                    "data_plane": "down"
+                }))?
+            );
+        } else {
+            println!("DFRelay daemon: not running");
+        }
+        std::process::exit(2);
     }
     let status = ipc::control_status(&socket)
         .await
         .context("query DFRelay daemon status")?;
-    println!("DFRelay daemon: running (pid {})", status.pid);
-    if !status.version.is_empty() {
-        println!("Version: {}", status.version);
-    }
-    let mode = if status.managed {
-        match &status.service {
-            Some(service) => format!("service-managed ({})", service.summary()),
-            None => "service-managed".to_string(),
-        }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&status)?);
     } else {
-        "ad-hoc".to_string()
-    };
-    println!("Mode: {mode}");
-    println!(
-        "Proxy: {} (uptime {})",
-        proxy_label(&status.proxy),
-        format_uptime(status.uptime_secs)
-    );
-    println!("Node: {}", status.current_node.as_deref().unwrap_or("-"));
-    println!(
-        "Listen: {}",
-        if status.listen.is_empty() {
-            "-"
-        } else {
-            status.listen.as_str()
+        println!("DFRelay daemon: running (pid {})", status.pid);
+        if !status.version.is_empty() {
+            println!("Version: {}", status.version);
         }
-    );
-    Ok(())
+        let mode = if status.managed {
+            match &status.service {
+                Some(service) => format!("service-managed ({})", service.summary()),
+                None => "service-managed".to_string(),
+            }
+        } else {
+            "ad-hoc".to_string()
+        };
+        println!("Mode: {mode}");
+        println!(
+            "Proxy: {} (uptime {})",
+            proxy_label(&status.proxy),
+            format_uptime(status.uptime_secs)
+        );
+        println!("Data plane: {:?}", status.data_plane);
+        println!("Node: {}", status.current_node.as_deref().unwrap_or("-"));
+        println!(
+            "Listen: {}",
+            if status.listen.is_empty() {
+                "-"
+            } else {
+                status.listen.as_str()
+            }
+        );
+        if let Some(saved_at) = status.last_good_saved_at.as_deref() {
+            println!("Last known good: {saved_at}");
+        }
+        if status.restart_degraded {
+            println!(
+                "Recovery: degraded (attempt {}; next in {})",
+                status.restart_attempts,
+                status
+                    .next_restart_in_secs
+                    .map(format_uptime)
+                    .unwrap_or_else(|| "-".to_string())
+            );
+        }
+    }
+    std::process::exit(status_exit_code(&status));
 }
 
 async fn report_start(socket: &Path) {
@@ -607,7 +649,7 @@ mod tests {
                 Command::Start => "start",
                 Command::Stop => "stop",
                 Command::Restart => "restart",
-                Command::Status => "status",
+                Command::Status { .. } => "status",
                 Command::Serve => "serve",
                 Command::Service { .. } => "service",
             };
@@ -660,11 +702,37 @@ mod tests {
     fn short_path_flags_apply_to_subcommands() {
         let cli = parse(&["dfr", "status", "-c", "/tmp/a.toml"]).unwrap();
         assert_eq!(cli.config, Some(PathBuf::from("/tmp/a.toml")));
-        assert!(matches!(cli.command, Some(Command::Status)));
+        assert!(matches!(cli.command, Some(Command::Status { json: false })));
 
         let cli = parse(&["dfr", "-d", "/tmp/data", "stop"]).unwrap();
         assert_eq!(cli.data_dir, Some(PathBuf::from("/tmp/data")));
         assert!(matches!(cli.command, Some(Command::Stop)));
+    }
+
+    #[test]
+    fn status_json_flag_parses() {
+        let cli = parse(&["dfr", "status", "--json"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Status { json: true })));
+    }
+
+    #[test]
+    fn status_exit_codes_distinguish_health_states() {
+        let status = |data_plane: &str| -> DaemonStatus {
+            serde_json::from_value(serde_json::json!({
+                "pid": 1,
+                "managed": false,
+                "proxy": "Running",
+                "uptime_secs": 0,
+                "listen": "",
+                "current_node": null,
+                "data_plane": data_plane
+            }))
+            .unwrap()
+        };
+        assert_eq!(status_exit_code(&status("ok")), 0);
+        assert_eq!(status_exit_code(&status("down")), 3);
+        assert_eq!(status_exit_code(&status("unverified")), 4);
+        assert_eq!(status_exit_code(&status("failed")), 4);
     }
 
     #[test]

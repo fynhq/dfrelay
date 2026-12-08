@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::net::UnixListener;
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -28,13 +28,14 @@ use crate::state::{
     SetupState, SubscriptionForm,
 };
 use crate::subscription::model::Node;
-use crate::subscription::{self, merge_nodes, FetchOptions, SubscriptionRuntime};
+use crate::subscription::{self, merge_nodes, SubscriptionRuntime};
 use crate::text::{sanitize_display, sanitize_owned};
-use crate::view::DaemonStatus;
+use crate::view::{DaemonStatus, DaemonSubscriptionStatus, DataPlaneStatus};
 
 mod binary_state;
 mod health;
 mod keys;
+mod last_good;
 mod metrics;
 mod metrics_state;
 mod proxy;
@@ -49,8 +50,9 @@ mod view_snapshot;
 
 use binary_state::BinaryState;
 use health::HealthState;
+use last_good::LastGoodState;
 use metrics_state::MetricsState;
-use proxy::{ProxyRuntime, RestartPhase, StartPlan};
+use proxy::{PlanSource, ProxyRuntime, RestartPhase, StartPlan};
 use quality::QualityBook;
 use selection_state::{PendingSelection, SelectionState};
 use subscriptions::SubscriptionState;
@@ -59,6 +61,7 @@ use ui_state::{NodeSort, PageCursor, UiState};
 
 const MAX_RESTART_ATTEMPTS: u32 = 5;
 const RESTART_DELAYS: [u64; MAX_RESTART_ATTEMPTS as usize] = [1, 2, 5, 10, 30];
+const DEGRADED_RESTART_DELAYS: [u64; 4] = [300, 900, 1800, 3600];
 const MAX_PREFLIGHT_REVALIDATIONS: u32 = 3;
 const DELAY_TEST_CONCURRENCY: usize = 4;
 const DELAY_SWEEP_COOLDOWN: Duration = Duration::from_secs(300);
@@ -91,12 +94,17 @@ const PROXY_IP_STARTUP_GRACE: Duration = Duration::from_secs(30);
 const SUBSCRIPTION_STARTUP_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 const SUBSCRIPTION_REFRESH_MIN_BACKOFF: Duration = Duration::from_secs(5 * 60);
 const SUBSCRIPTION_REFRESH_MAX_BACKOFF: Duration = Duration::from_secs(6 * 60 * 60);
+const SUSPECT_REFRESH_DELAY: Duration = Duration::from_secs(30);
+const SUBSCRIPTION_APPLY_FAILURE_COOLDOWN: Duration = Duration::from_secs(60 * 60);
+const SUSPECT_SHRINK_DIVISOR: usize = 5;
+const SUSPECT_UNSUPPORTED_PERCENT: usize = 50;
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
 const IDLE_METRICS_INTERVAL: Duration = Duration::from_secs(3);
 const PROXIES_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const EVENT_QUEUE_WARN_DEPTH: usize = 64;
 const EVENT_QUEUE_LOG_INTERVAL: Duration = Duration::from_secs(300);
+const EVENT_CHANNEL_CAPACITY: usize = 4096;
 pub const MAX_LIST_ROWS: usize = 200;
 pub const TOAST_TTL: Duration = Duration::from_secs(3);
 pub const MAX_CLIENTS: usize = 16;
@@ -394,11 +402,15 @@ pub struct App {
     managed: bool,
     service: Option<ServiceIdentity>,
     pub should_quit: bool,
+    daemon_started_at: Instant,
+    last_wall_tick: jiff::Timestamp,
     health: HealthState,
+    last_good: LastGoodState,
+    startup_lkg_active: bool,
     stats: RuntimeStats,
     binary_manager: BinaryManager,
-    events_tx: UnboundedSender<AppEvent>,
-    events_rx: UnboundedReceiver<AppEvent>,
+    events_tx: Sender<AppEvent>,
+    events_rx: Receiver<AppEvent>,
     event_queue_pressure: Arc<ipc::EventQueuePressure>,
     clients: HashMap<u64, ClientHandle>,
 }
@@ -495,10 +507,14 @@ impl App {
     }
 
     fn save_config_changes(&mut self, config: Config) -> Result<(), String> {
+        let subscriptions_changed = self.config.subscriptions != config.subscriptions;
         config
             .save(&self.paths.config_file)
             .map_err(|err| err.to_string())?;
         self.config = config;
+        if subscriptions_changed {
+            self.prune_last_good_sources();
+        }
         Ok(())
     }
 
@@ -540,7 +556,35 @@ impl App {
         let startup_cache_fresh = cached_subscription_age(&cached_subscriptions)
             .is_some_and(|age| age < SUBSCRIPTION_STARTUP_MAX_AGE);
         let has_enabled = config.enabled_subscriptions().next().is_some();
-        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let mut last_good_state = LastGoodState::default();
+        let startup_nodes = match last_good::load(&paths, &config.subscriptions) {
+            Ok(Some(loaded)) => {
+                logger.app(
+                    LogLevel::Info,
+                    format!(
+                        "loaded last-known-good plan: {} nodes from {} subscriptions",
+                        loaded.nodes.len(),
+                        loaded.source_count
+                    ),
+                );
+                last_good_state.loaded = true;
+                last_good_state.sources = loaded.sources;
+                last_good_state.saved_at = Some(loaded.saved_at);
+                last_good_state.source_count = loaded.source_count;
+                last_good_state.node_count = loaded.nodes.len();
+                loaded.nodes
+            }
+            Ok(None) => cached_nodes,
+            Err(err) => {
+                logger.app(
+                    LogLevel::Warn,
+                    format!("last-known-good unavailable: {err}"),
+                );
+                last_good_state.last_error = Some(err);
+                cached_nodes
+            }
+        };
+        let (events_tx, events_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let mut app = Self {
             config,
             paths,
@@ -551,13 +595,14 @@ impl App {
             },
             proxy_runtime: ProxyRuntime::default(),
             metrics_state: MetricsState {
-                nodes: cached_nodes,
+                nodes: startup_nodes,
                 local_ips: netinfo::local_addresses(false),
                 ..MetricsState::default()
             },
             subscription_state: SubscriptionState {
                 subscriptions: cached_subscriptions,
                 last_subscription_refresh: startup_cache_fresh.then(Instant::now),
+                last_subscription_refresh_wall: startup_cache_fresh.then(jiff::Timestamp::now),
                 subscription_refresh_backoff: SUBSCRIPTION_REFRESH_MIN_BACKOFF,
                 ..SubscriptionState::default()
             },
@@ -571,7 +616,11 @@ impl App {
             managed: false,
             service: None,
             should_quit: false,
+            daemon_started_at: Instant::now(),
+            last_wall_tick: jiff::Timestamp::now(),
             health: HealthState::default(),
+            startup_lkg_active: last_good_state.loaded,
+            last_good: last_good_state,
             stats: RuntimeStats::default(),
             selection_state: SelectionState::default(),
             binary_manager,
@@ -607,7 +656,7 @@ impl App {
             self.event_queue_pressure.clone(),
         );
         spawn_signal_handler(self.events_tx.clone());
-        let _ = self.events_tx.send(AppEvent::AutoStart);
+        let _ = self.events_tx.send(AppEvent::AutoStart).await;
         let mut ticker = tokio::time::interval(Duration::from_millis(250));
         let now = Instant::now();
         let mut last_publish = now.checked_sub(PUBLISH_INTERVAL).unwrap_or(now);
@@ -768,10 +817,14 @@ impl App {
                             .iter()
                             .any(|config| &config.id == id)
                     });
+                if self.handle_suspicious_subscription_result(&ordered, true) {
+                    return;
+                }
                 let node_count: usize = ordered.iter().map(|item| item.nodes.len()).sum();
                 let capped = node_count > subscription::MAX_TOTAL_NODES;
                 self.subscription_state.subscriptions = ordered;
                 self.recompute_nodes();
+                self.clear_emergency_all_if_matched();
                 if capped {
                     self.logger.app(
                         LogLevel::Warn,
@@ -840,6 +893,10 @@ impl App {
                     self.note_subscription_apply();
                 }
                 self.retry_pending_start();
+                if self.proxy_runtime.status == ProxyStatus::Failed {
+                    self.maybe_enable_emergency_all("subscription refresh");
+                    self.retry_proxy_soon();
+                }
                 if recovery_refresh {
                     self.finish_recovery_refresh();
                 }
@@ -863,6 +920,10 @@ impl App {
                 let name = runtime.config.name.clone();
                 let error = runtime.error.clone();
                 let node_count = runtime.nodes.len();
+                if self.handle_suspicious_subscription_result(std::slice::from_ref(&runtime), false)
+                {
+                    return;
+                }
                 if let Some(existing) = self
                     .subscription_state
                     .subscriptions
@@ -874,7 +935,12 @@ impl App {
                     self.subscription_state.subscriptions.push(runtime);
                 }
                 self.recompute_nodes();
+                self.clear_emergency_all_if_matched();
                 self.finalize_subscription_change();
+                if self.proxy_runtime.status == ProxyStatus::Failed {
+                    self.maybe_enable_emergency_all("subscription update");
+                    self.retry_proxy_soon();
+                }
                 match error {
                     Some(err) => {
                         self.logger.app(
@@ -955,6 +1021,8 @@ impl App {
                     Ok(proxy) => {
                         let clash = proxy.clash.clone();
                         let ipv6 = proxy.ipv6;
+                        let egress_verified = proxy.egress_verified;
+                        self.startup_lkg_active = false;
                         self.proxy_runtime.proxy = Some(proxy);
                         self.proxy_runtime.status = ProxyStatus::Running;
                         self.proxy_runtime.restart_phase = RestartPhase::Idle;
@@ -963,6 +1031,11 @@ impl App {
                         self.proxy_runtime.restart_at = None;
                         self.proxy_runtime.stable_reset_at =
                             Some(Instant::now() + Duration::from_secs(60));
+                        self.proxy_runtime.active_plan_verified = egress_verified;
+                        self.proxy_runtime.last_canary_at = egress_verified.then(Instant::now);
+                        if egress_verified {
+                            self.commit_last_good(&plan);
+                        }
                         self.proxy_runtime.last_running_plan = Some(*plan);
                         self.proxy_runtime.restart_fallback_plan = None;
                         self.metrics_state.last_totals = None;
@@ -1002,11 +1075,15 @@ impl App {
                         if let Some(fallback) =
                             fallback.filter(|fallback| fallback != plan.as_ref())
                         {
+                            if self.subscription_state.pending_refresh_apply.is_some() {
+                                self.subscription_state.apply_retry_at =
+                                    Some(Instant::now() + SUBSCRIPTION_APPLY_FAILURE_COOLDOWN);
+                            }
                             self.proxy_runtime.status = ProxyStatus::Failed;
                             self.proxy_runtime.restart_phase = RestartPhase::Starting;
                             self.logger.app(
                                 LogLevel::Warn,
-                                "new configuration failed to start; restoring the previous runtime plan",
+                                "new configuration failed to start; restoring the previous node set with current settings",
                             );
                             match self.start_proxy_with_plan(fallback, None) {
                                 Ok(()) => return,
@@ -1020,7 +1097,15 @@ impl App {
                                 }
                             }
                         }
+                        if self.promote_latest_cache_after_lkg_failure() {
+                            self.logger.app(
+                                LogLevel::Warn,
+                                "last-known-good failed to start; retrying with the latest fetched nodes",
+                            );
+                        }
                         self.proxy_runtime.status = ProxyStatus::Failed;
+                        self.proxy_runtime.active_plan_verified = false;
+                        self.proxy_runtime.last_canary_at = None;
                         self.proxy_runtime.restart_phase = RestartPhase::Idle;
                         self.selection_state.pending_auto_start = false;
                         self.proxy_runtime.topology.clear();
@@ -1038,6 +1123,8 @@ impl App {
                 }
                 self.proxy_runtime.stop_task = None;
                 self.proxy_runtime.status = ProxyStatus::Stopped;
+                self.proxy_runtime.active_plan_verified = false;
+                self.proxy_runtime.last_canary_at = None;
                 self.selection_state.pending_auto_start = false;
                 self.proxy_runtime.topology.clear();
                 self.proxy_runtime.started_at = None;
@@ -1056,11 +1143,7 @@ impl App {
                     self.proxy_runtime.restart_phase = RestartPhase::Starting;
                 }
                 if let Some(plan) = restart_plan {
-                    let fallback = self
-                        .proxy_runtime
-                        .last_running_plan
-                        .clone()
-                        .filter(|fallback| fallback != &plan);
+                    let fallback = self.safe_fallback_plan(&plan);
                     if let Err(err) = self.start_proxy_with_plan(plan, fallback.clone()) {
                         self.logger.app(
                             LogLevel::Error,
@@ -1158,8 +1241,32 @@ impl App {
                             self.sort_nodes_if_visible();
                             return;
                         }
-                        let recovered = self.health.pause_until.take().is_some()
-                            || self.health.no_node_level > 0;
+                        if !self.proxy_runtime.active_plan_verified {
+                            if let Some(plan) = self.proxy_runtime.last_running_plan.clone() {
+                                self.proxy_runtime.active_plan_verified = true;
+                                self.proxy_runtime.last_canary_at = Some(Instant::now());
+                                self.commit_last_good(&plan);
+                                self.logger.app(
+                                    LogLevel::Info,
+                                    "data-plane canary verified by a live health probe",
+                                );
+                            }
+                        }
+                        let budget_paused = self.health.switch_budget_paused
+                            && self
+                                .health
+                                .pause_until
+                                .is_some_and(|at| at > Instant::now());
+                        let paused = if budget_paused {
+                            false
+                        } else {
+                            let paused = self.health.pause_until.take().is_some();
+                            if paused {
+                                self.health.switch_budget_paused = false;
+                            }
+                            paused
+                        };
+                        let recovered = paused || self.health.no_node_level > 0;
                         let had_failures = self.health.failures > 0;
                         self.health.no_node_level = 0;
                         self.health.failures = 0;
@@ -1270,15 +1377,17 @@ impl App {
                 self.spawn_guarded(BackgroundTask::Selection, async move {
                     match select_with_generation(client, &tag, &token, &lock, generation, 0).await {
                         Some(Ok(())) => {
-                            let _ = tx.send(AppEvent::RecoveryApplied {
-                                epoch,
-                                target,
-                                trigger,
-                                generation,
-                            });
+                            let _ = tx
+                                .send(AppEvent::RecoveryApplied {
+                                    epoch,
+                                    target,
+                                    trigger,
+                                    generation,
+                                })
+                                .await;
                         }
                         Some(Err(err)) => {
-                            let _ = tx.send(AppEvent::Error(err.to_string()));
+                            let _ = tx.send(AppEvent::Error(err.to_string())).await;
                         }
                         None => {}
                     }
@@ -1576,7 +1685,31 @@ impl App {
         let Some(client) = self.clients.get(&client_id) else {
             return;
         };
+        let now = Instant::now();
+        let data_plane = if self.proxy_runtime.status != ProxyStatus::Running {
+            DataPlaneStatus::Down
+        } else if self.health.no_node_level > 0 || self.health.failures >= HEALTH_FAILURE_THRESHOLD
+        {
+            DataPlaneStatus::Failed
+        } else if self.proxy_runtime.active_plan_verified {
+            DataPlaneStatus::Ok
+        } else {
+            DataPlaneStatus::Unverified
+        };
+        let next_subscription_retry = [
+            self.subscription_state.subscription_refresh_retry_at,
+            self.subscription_state
+                .suspect_refresh
+                .as_ref()
+                .map(|suspect| suspect.retry_at),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|at| at.saturating_duration_since(now).as_secs());
         let status = DaemonStatus {
+            schema_version: crate::view::status_schema_version(),
+            daemon_running: true,
             pid: std::process::id(),
             managed: self.managed,
             service: self.service.clone(),
@@ -1586,9 +1719,63 @@ impl App {
                 .started_at
                 .map(|started| started.elapsed().as_secs())
                 .unwrap_or(0),
+            daemon_uptime_secs: self.daemon_started_at.elapsed().as_secs(),
             listen: self.listen_addresses(),
             current_node: self.current_node(),
             version: crate::version::DISPLAY.to_string(),
+            data_plane,
+            active_plan_verified: self.proxy_runtime.active_plan_verified,
+            last_canary_age_secs: self
+                .proxy_runtime
+                .last_canary_at
+                .map(|at| at.elapsed().as_secs()),
+            last_good_saved_at: self.last_good.saved_at.clone(),
+            last_good_error: self
+                .last_good
+                .last_error
+                .clone()
+                .map(crate::text::sanitize_owned),
+            last_good_nodes: self.last_good.node_count,
+            last_good_subscriptions: self.last_good.source_count,
+            restart_attempts: self.proxy_runtime.restart_attempts,
+            restart_degraded: self.proxy_runtime.restart_attempts >= MAX_RESTART_ATTEMPTS,
+            next_restart_in_secs: self
+                .proxy_runtime
+                .restart_at
+                .map(|at| at.saturating_duration_since(now).as_secs()),
+            next_subscription_retry_in_secs: next_subscription_retry,
+            subscription_suspect: self.subscription_state.suspect_refresh.is_some(),
+            emergency_all: self.selection_state.emergency_all,
+            last_error: self
+                .ui_state
+                .last_error
+                .clone()
+                .map(crate::text::sanitize_owned),
+            subscriptions: self
+                .subscription_state
+                .subscriptions
+                .iter()
+                .map(|runtime| DaemonSubscriptionStatus {
+                    id: runtime.config.id.clone(),
+                    name: crate::text::sanitize_owned(runtime.config.name.clone()),
+                    enabled: runtime.config.enabled,
+                    node_count: runtime.nodes.len(),
+                    unsupported_count: runtime.unsupported_count,
+                    unsupported_reasons: runtime.unsupported_reasons.clone(),
+                    last_updated: runtime.last_updated.clone(),
+                    stale: runtime.stale,
+                    error: runtime.error.clone().map(crate::text::sanitize_owned),
+                    error_kind: runtime.error_kind.map(|kind| kind.as_str().to_string()),
+                    fetched_via_proxy: runtime.fetched_via_proxy,
+                })
+                .collect(),
+            pending_subscription_apply: self.subscription_state.pending_refresh_apply.as_ref().map(
+                |pending| crate::view::SubscriptionApplyView {
+                    added: pending.diff.added,
+                    removed: pending.diff.removed,
+                    auto_changed: pending.diff.auto_changed,
+                },
+            ),
         };
         let _ = client.tx.try_send(ServerMsg::Status(Box::new(status)));
     }
@@ -1640,7 +1827,7 @@ impl App {
                     LogLevel::Error,
                     format!("background task panicked: {message}"),
                 );
-                let _ = tx.send(AppEvent::BackgroundPanic { task, message });
+                let _ = tx.send(AppEvent::BackgroundPanic { task, message }).await;
             }
         })
     }
@@ -1889,8 +2076,64 @@ impl App {
         }
     }
 
+    fn handle_system_resume(&mut self) -> bool {
+        let now = jiff::Timestamp::now();
+        let jump = now.as_second().abs_diff(self.last_wall_tick.as_second());
+        self.last_wall_tick = now;
+        if jump < 120 {
+            return false;
+        }
+        self.logger.app(
+            LogLevel::Warn,
+            format!(
+                "system resume or wall-clock jump detected ({jump}s); revalidating runtime state"
+            ),
+        );
+        self.health.last_probe = None;
+        self.health.last_connections_at = None;
+        self.health.last_proxies_at = None;
+        self.health.fast_probe_pending = true;
+        if !self.health.switch_budget_paused {
+            self.health.pause_until = None;
+        }
+        let now_instant = Instant::now();
+        self.metrics_state.last_local_ips = now_instant
+            .checked_sub(Duration::from_secs(30))
+            .unwrap_or(now_instant);
+        self.metrics_state.last_proxy_ips = now_instant
+            .checked_sub(Duration::from_secs(300))
+            .unwrap_or(now_instant);
+        if self.proxy_runtime.status == ProxyStatus::Failed {
+            self.proxy_runtime.restart_at = Some(now_instant);
+        }
+        if let Some(suspect) = self.subscription_state.suspect_refresh.as_mut() {
+            suspect.retry_at = now_instant;
+        }
+        let transient_subscription_error = self
+            .subscription_state
+            .subscriptions
+            .iter()
+            .filter(|runtime| runtime.config.enabled)
+            .any(|runtime| {
+                matches!(
+                    runtime.error_kind,
+                    Some(
+                        subscription::SubscriptionErrorKind::Network
+                            | subscription::SubscriptionErrorKind::Dns
+                            | subscription::SubscriptionErrorKind::RateLimited
+                            | subscription::SubscriptionErrorKind::Server
+                    )
+                )
+            });
+        if transient_subscription_error {
+            self.subscription_state.subscription_refresh_retry_at = None;
+            self.subscription_state.subscription_refresh_backoff = SUBSCRIPTION_REFRESH_MIN_BACKOFF;
+        }
+        true
+    }
+
     async fn on_tick(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.handle_system_resume();
         if self
             .ui_state
             .message_at
@@ -1919,6 +2162,8 @@ impl App {
                 task.abort();
             }
             self.proxy_runtime.status = ProxyStatus::Failed;
+            self.proxy_runtime.active_plan_verified = false;
+            self.proxy_runtime.last_canary_at = None;
             self.selection_state.pending_auto_start = false;
             self.proxy_runtime.stable_reset_at = None;
             self.proxy_runtime.topology.clear();
@@ -1962,6 +2207,7 @@ impl App {
         }
         self.maybe_probe_health();
         self.maybe_apply_subscription_changes();
+        self.refresh_suspect_subscription_if_due();
         if self.subscription_refresh_due() {
             self.refresh_subscriptions();
             changed = true;
@@ -2074,8 +2320,8 @@ impl App {
     }
 }
 
-fn report_clash_error(
-    tx: &UnboundedSender<AppEvent>,
+async fn report_clash_error(
+    tx: &Sender<AppEvent>,
     label: &str,
     last_error: &mut Option<String>,
     err: ClashError,
@@ -2083,7 +2329,7 @@ fn report_clash_error(
     let message = format!("{label}: {err}");
     if last_error.as_deref() != Some(message.as_str()) {
         *last_error = Some(message.clone());
-        let _ = tx.send(AppEvent::Info(message));
+        let _ = tx.send(AppEvent::Info(message)).await;
     }
 }
 
@@ -2156,8 +2402,12 @@ fn empty_runtime(config: SubscriptionConfig) -> SubscriptionRuntime {
         source_url_hash: None,
         nodes: Vec::new(),
         unsupported_count: 0,
+        unsupported_reasons: std::collections::BTreeMap::new(),
         last_updated: None,
         error: None,
+        error_kind: None,
+        retry_after_secs: None,
+        fetched_via_proxy: false,
         stale: false,
     }
 }
@@ -2169,7 +2419,7 @@ fn default_subscription_name(url: &str) -> String {
         .unwrap_or_else(|| "subscription".to_string())
 }
 
-fn spawn_signal_handler(tx: UnboundedSender<AppEvent>) {
+fn spawn_signal_handler(tx: Sender<AppEvent>) {
     tokio::spawn(async move {
         #[cfg(unix)]
         {
@@ -2191,7 +2441,7 @@ fn spawn_signal_handler(tx: UnboundedSender<AppEvent>) {
         {
             let _ = tokio::signal::ctrl_c().await;
         }
-        let _ = tx.send(AppEvent::DaemonSignal);
+        let _ = tx.send(AppEvent::DaemonSignal).await;
     });
 }
 

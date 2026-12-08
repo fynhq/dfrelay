@@ -432,6 +432,14 @@ impl Paths {
         self.cache_dir.join("subscriptions.json")
     }
 
+    pub fn last_good(&self) -> PathBuf {
+        self.cache_dir.join("last_good.json")
+    }
+
+    pub fn child_state(&self) -> PathBuf {
+        self.runtime_dir.join("sing-box-child.json")
+    }
+
     pub fn control_socket(&self) -> PathBuf {
         self.runtime_dir.join("control.sock")
     }

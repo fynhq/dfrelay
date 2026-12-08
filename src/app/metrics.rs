@@ -36,7 +36,11 @@ impl App {
                                 {
                                     interval = IDLE_METRICS_INTERVAL;
                                 }
-                                if tx.send(AppEvent::Connections { epoch, snapshot }).is_err() {
+                                if tx
+                                    .send(AppEvent::Connections { epoch, snapshot })
+                                    .await
+                                    .is_err()
+                                {
                                     break;
                                 }
                             }
@@ -46,13 +50,18 @@ impl App {
                                     clash_api_label,
                                     &mut last_connection_error,
                                     err,
-                                );
+                                )
+                                .await;
                             }
                         }
                         match proxies {
                             Ok(snapshot) => {
                                 last_proxy_error = None;
-                                if tx.send(AppEvent::Proxies { epoch, snapshot }).is_err() {
+                                if tx
+                                    .send(AppEvent::Proxies { epoch, snapshot })
+                                    .await
+                                    .is_err()
+                                {
                                     break;
                                 }
                             }
@@ -62,7 +71,8 @@ impl App {
                                     clash_api_label,
                                     &mut last_proxy_error,
                                     err,
-                                );
+                                )
+                                .await;
                             }
                         }
                         next_proxies = Instant::now() + PROXIES_REFRESH_INTERVAL;
@@ -75,7 +85,11 @@ impl App {
                                 {
                                     interval = IDLE_METRICS_INTERVAL;
                                 }
-                                if tx.send(AppEvent::Connections { epoch, snapshot }).is_err() {
+                                if tx
+                                    .send(AppEvent::Connections { epoch, snapshot })
+                                    .await
+                                    .is_err()
+                                {
                                     break;
                                 }
                             }
@@ -85,7 +99,8 @@ impl App {
                                     clash_api_label,
                                     &mut last_connection_error,
                                     err,
-                                );
+                                )
+                                .await;
                             }
                         }
                     }
@@ -144,7 +159,7 @@ impl App {
                 Ok(ip) => ips.push(format!("v6 {ip}")),
                 Err(err) => errors.push(format!("v6 {err}")),
             }
-            let _ = tx.send(AppEvent::ProxyIps { epoch, ips, errors });
+            let _ = tx.send(AppEvent::ProxyIps { epoch, ips, errors }).await;
         });
     }
 
@@ -170,24 +185,30 @@ impl App {
             let failed = matches!(health_outcome(&result), HealthOutcome::Failed);
             match result {
                 Ok(delay) => {
-                    let _ = tx.send(AppEvent::NodeDelay {
-                        epoch,
-                        tag: tag.clone(),
-                        delay: Some(delay),
-                        failed: false,
-                        clear_testing: true,
-                    });
-                    let _ = tx.send(AppEvent::Info(format!("{label}: {tag} {delay} ms")));
+                    let _ = tx
+                        .send(AppEvent::NodeDelay {
+                            epoch,
+                            tag: tag.clone(),
+                            delay: Some(delay),
+                            failed: false,
+                            clear_testing: true,
+                        })
+                        .await;
+                    let _ = tx
+                        .send(AppEvent::Info(format!("{label}: {tag} {delay} ms")))
+                        .await;
                 }
                 Err(err) => {
-                    let _ = tx.send(AppEvent::NodeDelay {
-                        epoch,
-                        tag,
-                        delay: None,
-                        failed,
-                        clear_testing: true,
-                    });
-                    let _ = tx.send(AppEvent::Error(err.to_string()));
+                    let _ = tx
+                        .send(AppEvent::NodeDelay {
+                            epoch,
+                            tag,
+                            delay: None,
+                            failed,
+                            clear_testing: true,
+                        })
+                        .await;
+                    let _ = tx.send(AppEvent::Error(err.to_string())).await;
                 }
             }
         });
@@ -243,17 +264,19 @@ impl App {
                 }
                 while let Some(result) = tasks.join_next().await {
                     if let Ok((tag, delay, failed)) = result {
-                        let _ = tx.send(AppEvent::NodeDelay {
-                            epoch,
-                            tag,
-                            delay,
-                            failed,
-                            clear_testing: true,
-                        });
+                        let _ = tx
+                            .send(AppEvent::NodeDelay {
+                                epoch,
+                                tag,
+                                delay,
+                                failed,
+                                clear_testing: true,
+                            })
+                            .await;
                     }
                 }
             }
-            let _ = tx.send(AppEvent::NodeDelaySweepDone { epoch });
+            let _ = tx.send(AppEvent::NodeDelaySweepDone { epoch }).await;
         });
     }
 

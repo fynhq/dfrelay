@@ -13,14 +13,14 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::sync::mpsc;
 use tokio::sync::{watch, Semaphore};
 
 use crate::app::{AppEvent, BackgroundTask};
 use crate::view::{DaemonStatus, View};
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(120);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
@@ -236,7 +236,7 @@ impl ClientTx {
 
 pub fn spawn_listener(
     listener: UnixListener,
-    events_tx: UnboundedSender<AppEvent>,
+    events_tx: mpsc::Sender<AppEvent>,
     pressure: Arc<EventQueuePressure>,
 ) {
     tokio::spawn(async move {
@@ -261,7 +261,7 @@ pub fn spawn_listener(
                         .await
                         .is_err()
                         {
-                            let _ = events_tx.send(AppEvent::ClientDetached(id));
+                            let _ = events_tx.send(AppEvent::ClientDetached(id)).await;
                         }
                     });
                 }
@@ -270,10 +270,12 @@ pub fn spawn_listener(
                 }
                 Err(payload) => {
                     let message = crate::guard::panic_message(payload.as_ref());
-                    let _ = events_tx.send(AppEvent::BackgroundPanic {
-                        task: BackgroundTask::Ipc,
-                        message,
-                    });
+                    let _ = events_tx
+                        .send(AppEvent::BackgroundPanic {
+                            task: BackgroundTask::Ipc,
+                            message,
+                        })
+                        .await;
                     tokio::time::sleep(ACCEPT_BACKOFF).await;
                 }
             }
@@ -317,7 +319,7 @@ async fn next_line_limited<R: tokio::io::AsyncBufRead + Unpin>(
 
 async fn handle_client(
     stream: UnixStream,
-    events_tx: UnboundedSender<AppEvent>,
+    events_tx: mpsc::Sender<AppEvent>,
     pressure: Arc<EventQueuePressure>,
     id: u64,
 ) {
@@ -352,7 +354,7 @@ async fn handle_client(
         .await
         .is_err()
         {
-            let _ = write_events.send(AppEvent::ClientDetached(id));
+            let _ = write_events.send(AppEvent::ClientDetached(id)).await;
         }
     });
     let (accept_tx, accept_rx) = tokio::sync::oneshot::channel();
@@ -363,6 +365,7 @@ async fn handle_client(
             tx: client_tx,
             accept: accept_tx,
         })
+        .await
         .is_err()
     {
         return;
@@ -370,7 +373,7 @@ async fn handle_client(
     match tokio::time::timeout(HELLO_TIMEOUT, accept_rx).await {
         Ok(Ok(true)) => {}
         _ => {
-            let _ = events_tx.send(AppEvent::ClientDetached(id));
+            let _ = events_tx.send(AppEvent::ClientDetached(id)).await;
             return;
         }
     }
@@ -423,40 +426,54 @@ async fn handle_client(
         match message {
             ClientMsg::Hello { .. } => {}
             ClientMsg::Key { code, ctrl, alt } if viewer => {
-                let _ = events_tx.send(AppEvent::Key(code.to_key_event(ctrl, alt)));
+                let _ = events_tx
+                    .send(AppEvent::Key(code.to_key_event(ctrl, alt)))
+                    .await;
             }
             ClientMsg::Paste { text } if viewer && text.len() <= MAX_PASTE_BYTES => {
-                let _ = events_tx.send(AppEvent::Paste(text));
+                let _ = events_tx.send(AppEvent::Paste(text)).await;
             }
             ClientMsg::HelpViewport { max_scroll } if viewer => {
-                let _ = events_tx.send(AppEvent::HelpViewport(max_scroll as usize));
+                let _ = events_tx
+                    .send(AppEvent::HelpViewport(max_scroll as usize))
+                    .await;
             }
             ClientMsg::DashboardViewport { max_scroll } if viewer => {
-                let _ = events_tx.send(AppEvent::DashboardViewport(max_scroll as usize));
+                let _ = events_tx
+                    .send(AppEvent::DashboardViewport(max_scroll as usize))
+                    .await;
             }
             ClientMsg::LogDetailViewport { max_scroll } if viewer => {
-                let _ = events_tx.send(AppEvent::LogDetailViewport(max_scroll as usize));
+                let _ = events_tx
+                    .send(AppEvent::LogDetailViewport(max_scroll as usize))
+                    .await;
             }
             ClientMsg::StartProxy => {
-                let _ = events_tx.send(AppEvent::StartProxyRequest { client_id: id });
+                let _ = events_tx
+                    .send(AppEvent::StartProxyRequest { client_id: id })
+                    .await;
             }
             ClientMsg::Status => {
-                let _ = events_tx.send(AppEvent::StatusRequest { client_id: id });
+                let _ = events_tx
+                    .send(AppEvent::StatusRequest { client_id: id })
+                    .await;
             }
             ClientMsg::Shutdown => {
-                let _ = events_tx.send(AppEvent::ShutdownRequest { client_id: id });
+                let _ = events_tx
+                    .send(AppEvent::ShutdownRequest { client_id: id })
+                    .await;
             }
             _ => {}
         }
     }
-    let _ = events_tx.send(AppEvent::ClientDetached(id));
+    let _ = events_tx.send(AppEvent::ClientDetached(id)).await;
 }
 
 async fn write_client(
     mut write: OwnedWriteHalf,
     mut control: mpsc::UnboundedReceiver<ServerMsg>,
     mut view: watch::Receiver<Option<Arc<View>>>,
-    events_tx: UnboundedSender<AppEvent>,
+    events_tx: mpsc::Sender<AppEvent>,
     id: u64,
 ) {
     loop {
@@ -485,7 +502,7 @@ async fn write_client(
         match tokio::time::timeout(WRITE_TIMEOUT, write.write_all(&line)).await {
             Ok(Ok(())) => {}
             _ => {
-                let _ = events_tx.send(AppEvent::ClientDetached(id));
+                let _ = events_tx.send(AppEvent::ClientDetached(id)).await;
                 break;
             }
         }
@@ -778,6 +795,39 @@ fn incompatible_error(daemon_version: u32, client_version: u32) -> io::Error {
 mod tests {
     use super::*;
     use crate::state::ProxyStatus;
+    use crate::view::DataPlaneStatus;
+
+    fn status_base() -> DaemonStatus {
+        DaemonStatus {
+            schema_version: crate::view::status_schema_version(),
+            daemon_running: true,
+            pid: 0,
+            managed: false,
+            service: None,
+            proxy: ProxyStatus::Stopped,
+            uptime_secs: 0,
+            daemon_uptime_secs: 0,
+            listen: String::new(),
+            current_node: None,
+            version: String::new(),
+            data_plane: DataPlaneStatus::Down,
+            active_plan_verified: false,
+            last_canary_age_secs: None,
+            last_good_saved_at: None,
+            last_good_error: None,
+            last_good_nodes: 0,
+            last_good_subscriptions: 0,
+            restart_attempts: 0,
+            restart_degraded: false,
+            next_restart_in_secs: None,
+            next_subscription_retry_in_secs: None,
+            subscription_suspect: false,
+            emergency_all: false,
+            last_error: None,
+            subscriptions: Vec::new(),
+            pending_subscription_apply: None,
+        }
+    }
 
     #[test]
     fn status_protocol_roundtrip() {
@@ -790,12 +840,12 @@ mod tests {
         let status = DaemonStatus {
             pid: 42,
             managed: true,
-            service: None,
             proxy: ProxyStatus::Running,
             uptime_secs: 61,
             listen: "127.0.0.1:12000".into(),
             current_node: Some("node".into()),
             version: "1.0.0".into(),
+            ..status_base()
         };
         let line = serde_json::to_string(&ServerMsg::Status(Box::new(status))).unwrap();
         let Ok(ServerMsg::Status(status)) = serde_json::from_str::<ServerMsg>(&line) else {
@@ -974,21 +1024,17 @@ mod tests {
     }
 
     #[cfg(unix)]
-    async fn test_listener() -> (
-        tempfile::TempDir,
-        PathBuf,
-        mpsc::UnboundedReceiver<AppEvent>,
-    ) {
+    async fn test_listener() -> (tempfile::TempDir, PathBuf, mpsc::Receiver<AppEvent>) {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("control.sock");
         let listener = UnixListener::bind(&path).unwrap();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(64);
         spawn_listener(listener, tx, Arc::new(EventQueuePressure::new()));
         (dir, path, rx)
     }
 
     #[cfg(unix)]
-    async fn next_event(rx: &mut mpsc::UnboundedReceiver<AppEvent>) -> AppEvent {
+    async fn next_event(rx: &mut mpsc::Receiver<AppEvent>) -> AppEvent {
         tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
             .expect("daemon event timeout")
@@ -1125,7 +1171,7 @@ mod tests {
         let (control, control_rx) = mpsc::unbounded_channel();
         let (view, view_rx) = watch::channel(None);
         let tx = ClientTx { control, view };
-        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let (events_tx, _events_rx) = mpsc::channel(64);
         let writer = tokio::spawn(write_client(
             server_write,
             control_rx,
@@ -1211,13 +1257,12 @@ mod tests {
 
         tx.send(ServerMsg::Status(Box::new(DaemonStatus {
             pid: 42,
-            managed: false,
-            service: None,
             proxy: ProxyStatus::Running,
             uptime_secs: 1,
             listen: "127.0.0.1:12000".into(),
             current_node: Some("node".into()),
             version: "1.0.0".into(),
+            ..status_base()
         })))
         .unwrap();
         let line = read_line(&mut lines).await;

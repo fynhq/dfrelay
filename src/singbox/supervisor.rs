@@ -4,8 +4,10 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use base64::Engine as _;
 use ring::rand::{SecureRandom, SystemRandom};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 
@@ -15,7 +17,13 @@ use crate::logging::{LogLevel, Logger};
 use crate::subscription::model::Node;
 
 use super::binary::BinaryManager;
+use super::clash::ClashClient;
 use super::config_gen::{self, ConfigGenError};
+
+const EGRESS_FALLBACK_TEST_URL: &str = "https://cp.cloudflare.com/generate_204";
+const CLASH_READY_TIMEOUT: Duration = Duration::from_secs(5);
+const EGRESS_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const EGRESS_RESPONSE_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone)]
 pub struct ClashApiInfo {
@@ -31,8 +39,16 @@ pub struct RunningProxy {
     pub port: u16,
     pub ipv6: bool,
     pub lan_auth: Option<(String, String)>,
+    pub egress_verified: bool,
     signal: ChildSignal,
+    state_path: Option<std::path::PathBuf>,
     log_tasks: Vec<JoinHandle<()>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ChildState {
+    pid: u32,
+    start_time: (u64, u64),
 }
 
 struct ChildSignal {
@@ -175,6 +191,89 @@ fn process_start_time(pid: u32) -> Option<(u64, u64)> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn process_start_time(pid: u32) -> Option<(u64, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let end = stat.rfind(')')?;
+    let fields: Vec<&str> = stat[end + 1..].split_whitespace().collect();
+    let ticks = fields.get(19)?.parse::<u64>().ok()?;
+    Some((ticks, 0))
+}
+
+#[cfg(unix)]
+fn is_expected_process(pid: u32, start_time: (u64, u64)) -> bool {
+    if pid == 0 || process_start_time(pid) != Some(start_time) {
+        return false;
+    }
+    // SAFETY: signal 0 only checks existence and permissions.
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+#[cfg(unix)]
+async fn cleanup_orphan(paths: &Paths, logger: &Logger) {
+    let path = paths.child_state();
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let state = match serde_json::from_str::<ChildState>(&text) {
+        Ok(state) => state,
+        Err(_) => {
+            let _ = std::fs::remove_file(&path);
+            logger.app(
+                LogLevel::Warn,
+                "removed an invalid sing-box child-state file",
+            );
+            return;
+        }
+    };
+    if !is_expected_process(state.pid, state.start_time) {
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    logger.app(
+        LogLevel::Warn,
+        format!(
+            "terminating orphaned sing-box process {} from a previous daemon",
+            state.pid
+        ),
+    );
+    // SAFETY: pid identity was verified by process start time before signalling.
+    unsafe { libc::kill(state.pid as libc::pid_t, libc::SIGTERM) };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if !is_expected_process(state.pid, state.start_time) {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    logger.app(
+        LogLevel::Warn,
+        format!("forcing orphaned sing-box process {} to exit", state.pid),
+    );
+    // SAFETY: pid identity was verified again above and the process ignored SIGTERM.
+    unsafe { libc::kill(state.pid as libc::pid_t, libc::SIGKILL) };
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(not(unix))]
+async fn cleanup_orphan(_paths: &Paths, _logger: &Logger) {}
+
+#[cfg(unix)]
+fn record_child_state(paths: &Paths, pid: u32) -> Option<std::path::PathBuf> {
+    let start_time = process_start_time(pid)?;
+    let path = paths.child_state();
+    let state = ChildState { pid, start_time };
+    let text = serde_json::to_vec(&state).ok()?;
+    fsutil::write_private_atomic(&path, &text).ok()?;
+    Some(path)
+}
+
+#[cfg(not(unix))]
+fn record_child_state(_paths: &Paths, _pid: u32) -> Option<std::path::PathBuf> {
+    None
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SupervisorError {
     #[error("no nodes available")]
@@ -273,6 +372,7 @@ pub async fn start(
     let binary = BinaryManager::new(paths.clone())
         .locate()
         .ok_or(SupervisorError::BinaryMissing)?;
+    cleanup_orphan(paths, logger).await;
 
     let port = config.port;
     let listen_v4 = if config.allow_lan {
@@ -334,6 +434,7 @@ pub async fn start(
     configure_parent_death_signal(&mut command);
     let mut child = command.spawn()?;
     let pid = child.id().unwrap_or(0);
+    let state_path = record_child_state(paths, pid);
     let signal = ChildSignal::new(pid);
     let mut log_tasks = Vec::new();
     if let Some(stdout) = child.stdout.take() {
@@ -345,30 +446,189 @@ pub async fn start(
 
     if let Err(err) = wait_healthy(port, &mut child).await {
         let _ = child.kill().await;
+        remove_child_state(state_path.as_deref());
         for task in log_tasks {
             task.abort();
         }
         logger.singbox(LogLevel::Error, format!("startup failed: {err}"));
         return Err(err);
     }
+    let clash = ClashApiInfo {
+        port: clash_port,
+        secret,
+    };
+    if let Err(err) = wait_clash_ready(&clash).await {
+        let _ = child.kill().await;
+        remove_child_state(state_path.as_deref());
+        for task in log_tasks {
+            task.abort();
+        }
+        logger.singbox(LogLevel::Error, format!("startup failed: {err}"));
+        return Err(err);
+    }
+    let lan_auth = config
+        .lan_auth()
+        .map(|(username, password)| (username.to_string(), password.to_string()));
+    let targets = [config.test_url.as_str(), EGRESS_FALLBACK_TEST_URL];
+    let egress_verified = match verify_egress(port, lan_auth.as_ref(), &targets).await {
+        Ok(verified) => verified,
+        Err(err) => {
+            let _ = child.kill().await;
+            remove_child_state(state_path.as_deref());
+            for task in log_tasks {
+                task.abort();
+            }
+            logger.singbox(LogLevel::Error, format!("startup failed: {err}"));
+            return Err(SupervisorError::Health(err));
+        }
+    };
+    if !egress_verified {
+        logger.app(
+            LogLevel::Warn,
+            "mixed proxy started but the egress canary failed; plan remains unverified",
+        );
+    }
 
     logger.app(LogLevel::Info, format!("sing-box started (pid {pid})"));
     Ok(RunningProxy {
         child,
         pid,
-        clash: ClashApiInfo {
-            port: clash_port,
-            secret,
-        },
+        clash,
         listen_v4: listen_v4.to_string(),
         port,
         ipv6: ipv6_available,
-        lan_auth: config
-            .lan_auth()
-            .map(|(username, password)| (username.to_string(), password.to_string())),
+        lan_auth,
+        egress_verified,
         signal,
+        state_path,
         log_tasks,
     })
+}
+
+fn remove_child_state(path: Option<&Path>) {
+    if let Some(path) = path {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+async fn wait_clash_ready(clash: &ClashApiInfo) -> Result<(), SupervisorError> {
+    let client = ClashClient::new(clash.port, clash.secret.clone());
+    let deadline = tokio::time::Instant::now() + CLASH_READY_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(SupervisorError::Health(
+                "Clash API did not become ready".to_string(),
+            ));
+        }
+        let attempt =
+            tokio::time::timeout(remaining.min(Duration::from_secs(2)), client.proxies()).await;
+        if matches!(attempt, Ok(Ok(_))) {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn verify_egress(
+    port: u16,
+    auth: Option<&(String, String)>,
+    targets: &[&str],
+) -> Result<bool, String> {
+    let mut seen = std::collections::HashSet::new();
+    for target in targets {
+        if !seen.insert(*target) {
+            continue;
+        }
+        match proxy_connect_probe(port, auth, target).await {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(err) if err.contains("authentication") => return Err(err),
+            Err(_) => {}
+        }
+    }
+    Ok(false)
+}
+
+async fn proxy_connect_probe(
+    port: u16,
+    auth: Option<&(String, String)>,
+    target: &str,
+) -> Result<bool, String> {
+    let url = url::Url::parse(target).map_err(|_| "invalid canary URL".to_string())?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| "canary URL has no host".to_string())?;
+    let target_port = url
+        .port_or_known_default()
+        .ok_or_else(|| "canary URL has no port".to_string())?;
+    let authority = if host.contains(':') {
+        format!("[{host}]:{target_port}")
+    } else {
+        format!("{host}:{target_port}")
+    };
+    let mut request =
+        format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: dfrelay\r\n");
+    if let Some((username, password)) = auth {
+        let credentials = base64::engine::general_purpose::STANDARD
+            .encode(format!("{username}:{password}").as_bytes());
+        request.push_str(&format!("Proxy-Authorization: Basic {credentials}\r\n"));
+    }
+    request.push_str("\r\n");
+
+    let mut stream = tokio::time::timeout(
+        EGRESS_CONNECT_TIMEOUT,
+        tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)),
+    )
+    .await
+    .map_err(|_| "mixed proxy connect timed out".to_string())?
+    .map_err(|err| format!("mixed proxy connect failed: {err}"))?;
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|err| format!("mixed proxy write failed: {err}"))?;
+
+    let status = tokio::time::timeout(EGRESS_RESPONSE_TIMEOUT, async {
+        let mut buffer = Vec::with_capacity(1024);
+        let mut chunk = [0u8; 512];
+        loop {
+            let read = stream
+                .read(&mut chunk)
+                .await
+                .map_err(|err| format!("mixed proxy read failed: {err}"))?;
+            if read == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            if buffer.windows(4).any(|window| window == b"\r\n\r\n") || buffer.len() >= 8192 {
+                break;
+            }
+        }
+        parse_proxy_status(&buffer)
+    })
+    .await
+    .map_err(|_| "mixed proxy response timed out".to_string())??;
+    if status == 407 {
+        return Err("mixed proxy authentication failed".to_string());
+    }
+    Ok(status == 200)
+}
+
+fn parse_proxy_status(response: &[u8]) -> Result<u16, String> {
+    let text = std::str::from_utf8(response).map_err(|_| "invalid proxy response".to_string())?;
+    let line = text
+        .lines()
+        .next()
+        .ok_or_else(|| "empty proxy response".to_string())?;
+    let mut parts = line.split_whitespace();
+    let protocol = parts.next().unwrap_or_default();
+    if !protocol.starts_with("HTTP/") {
+        return Err("invalid proxy status line".to_string());
+    }
+    parts
+        .next()
+        .and_then(|value| value.parse::<u16>().ok())
+        .ok_or_else(|| "proxy status code missing".to_string())
 }
 
 pub async fn stop(mut proxy: RunningProxy, logger: &Logger) {
@@ -396,6 +656,7 @@ pub async fn stop(mut proxy: RunningProxy, logger: &Logger) {
         task.abort();
     }
     if stopped {
+        remove_child_state(proxy.state_path.as_deref());
         logger.app(LogLevel::Info, "sing-box stopped");
     } else {
         logger.app(LogLevel::Warn, "sing-box stop unconfirmed");
@@ -503,6 +764,32 @@ mod tests {
     }
 
     #[test]
+    fn parses_mixed_proxy_connect_status() {
+        assert_eq!(
+            parse_proxy_status(b"HTTP/1.1 200 Connection established\r\n\r\n").unwrap(),
+            200
+        );
+        assert_eq!(
+            parse_proxy_status(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").unwrap(),
+            502
+        );
+        assert!(parse_proxy_status(b"garbage").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn malformed_child_state_is_removed_without_signalling() {
+        use tempfile::TempDir;
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(dir.path());
+        paths.ensure().unwrap();
+        std::fs::write(paths.child_state(), b"not json").unwrap();
+        let logger = Logger::new(&paths.logs_dir, LogLevel::Info, LogLevel::Info).unwrap();
+        cleanup_orphan(&paths, &logger).await;
+        assert!(!paths.child_state().exists());
+    }
+
+    #[test]
     fn clash_port_is_allocated() {
         let port = allocate_clash_port(12000).unwrap();
         assert!(port > 0);
@@ -605,14 +892,33 @@ mod tests {
         r#"#!/bin/sh
 if [ "$1" = version ]; then echo "sing-box version 1.14.4"; exit 0; fi
 if [ "$1" = check ]; then exit 0; fi
-exec python3 -c 'import json,socket,sys,time
+exec python3 -c 'import json,socket,sys,threading,time
 c=json.load(open(sys.argv[1]))
 p=[i["listen_port"] for i in c["inbounds"] if i["type"]=="mixed"][0]
-s=socket.socket()
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("127.0.0.1", p))
-s.listen(16)
-time.sleep(30)' "$3"
+clash=int(c["experimental"]["clash_api"]["external_controller"].split(":")[-1])
+def serve(port, handler):
+ s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+ s.bind(("127.0.0.1", port)); s.listen(32)
+ def loop():
+  while True:
+   conn,_=s.accept(); threading.Thread(target=handler,args=(conn,),daemon=True).start()
+ threading.Thread(target=loop,daemon=True).start()
+def mixed(conn):
+ try:
+  data=conn.recv(8192)
+  if data.startswith(b"CONNECT"):
+   conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+  else:
+   conn.sendall(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+ except OSError: pass
+ finally: conn.close()
+def api(conn):
+ try:
+  conn.recv(8192); body=b"{\"proxies\":{}}"
+  conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "+str(len(body)).encode()+b"\r\n\r\n"+body)
+ except OSError: pass
+ finally: conn.close()
+serve(p,mixed); serve(clash,api); time.sleep(30)' "$3"
 "#
     }
 

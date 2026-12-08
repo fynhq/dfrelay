@@ -19,6 +19,10 @@ English | [中文](#dfrelay-zh)
 - Clash/Mihomo YAML, Base64 URI lists, sing-box JSON, and plain URI
   subscriptions; latency-based selection, keyword filters, manual switching,
   and failed-node recovery.
+- Unattended-operation safeguards: a last-known-good node snapshot, startup
+  Clash API and mixed-proxy canaries, guarded adoption of suspicious
+  subscription shrink, low-frequency restart retries that never stop, and
+  `dfr status --json` for external monitoring.
 - TUI with live traffic, connection counts, current node, local/proxy IP, logs
   with level and app/sing-box source filters, and a sing-box management popup.
 - Headless daemon for systemd/launchd, with foreground `dfr serve`; the TUI is a
@@ -55,14 +59,17 @@ dfr                 # attach the TUI; the daemon must already be running
 dfr start           # start an ad-hoc daemon, or the configured service
 dfr stop            # stop an ad-hoc daemon, or the configured service
 dfr restart         # restart an ad-hoc daemon, or the configured service
-dfr status          # show daemon mode, proxy state, node, and listen address
+dfr status          # show daemon mode, proxy state, data-plane health, and node
+dfr status --json   # stable machine-readable status for monitoring
 dfr serve           # run the daemon in the foreground for systemd/launchd
 dfr service forget  # remove the service marker after removing the service
 ```
 
 `dfr` is a pure client. If the daemon is not running, start it with `dfr start`
 or a service manager. `q` / `Ctrl-C` only exit the TUI; the daemon, proxy,
-subscriptions, and logs keep running. For supervisor-managed deployments, see
+subscriptions, and logs keep running. `dfr status --json` exits `0` for a
+healthy data plane, `2` when the daemon is absent, `3` when the proxy is down,
+and `4` when it is unverified or failed. For supervisor-managed deployments, see
 [Service templates](#service-templates).
 
 On first use, run `dfr start`, then `dfr`; install sing-box from its popup, add
@@ -258,6 +265,9 @@ DFRelay 是一个面向 Linux、macOS 与 Android Termux（arm64）的终端 TUI
   `[::1]:12000`）；可选局域网访问与 HTTP/SOCKS 认证。
 - 订阅支持 Clash/Mihomo YAML、Base64 URI 列表、sing-box JSON 与纯 URI；
   支持延迟自动选路、关键词过滤、手动切换和失败节点恢复。
+- 无人值守保护：最后验证可用的 LKG 节点快照、启动 Clash API 与 mixed 代理
+  canary、订阅异常骤降二次确认、永不停止的低频重启重试，以及供外部监控
+  使用的 `dfr status --json`。
 - TUI 展示网速、连接数、当前节点、本机/代理 IP，支持按级别与 app/sing-box
   来源过滤日志，并提供 sing-box 管理弹窗。
 - 无界面 daemon 可由 systemd/launchd 托管；TUI 只是客户端，不负责 daemon 生命周期。
@@ -289,13 +299,16 @@ dfr                 # 连接 TUI；daemon 必须已经运行
 dfr start           # 后台启动 ad-hoc daemon，或启动已配置的系统服务
 dfr stop            # 停止 ad-hoc daemon，或停止已配置的系统服务
 dfr restart         # 重启 ad-hoc daemon，或重启已配置的系统服务
-dfr status          # 查看模式、代理状态、当前节点和监听地址
+dfr status          # 查看模式、代理状态、数据面健康、当前节点和监听地址
+dfr status --json   # 稳定的机器可读状态，供外部监控
 dfr serve           # 前台运行 daemon，供 systemd/launchd 托管
 dfr service forget  # 移除服务后清理 service marker
 ```
 
 `dfr` 只是客户端。daemon 没运行时应执行 `dfr start` 或通过服务管理器启动。
-`q` / `Ctrl-C` 只退出界面，daemon、代理、订阅和日志继续运行。服务托管部署见
+`q` / `Ctrl-C` 只退出界面，daemon、代理、订阅和日志继续运行。
+`dfr status --json` 在数据面正常时退出 `0`，daemon 不存在为 `2`，代理停止为
+`3`，未验证或失败为 `4`。服务托管部署见
 [服务模板](#service-templates-zh)。
 
 首次使用先执行 `dfr start`，再执行 `dfr`；在 sing-box 弹窗中安装 sing-box，按

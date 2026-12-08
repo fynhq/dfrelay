@@ -1,4 +1,25 @@
 use super::*;
+use crate::subscription::FetchOptions;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SuspectSource {
+    pub(crate) id: String,
+    pub(crate) name: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SuspectRefresh {
+    pub(crate) retry_at: Instant,
+    pub(crate) sources: Vec<SuspectSource>,
+}
+
+fn suspect_names(sources: &[SuspectSource]) -> String {
+    sources
+        .iter()
+        .map(|source| source.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct SubscriptionState {
@@ -7,10 +28,13 @@ pub(crate) struct SubscriptionState {
     pub(crate) subscription_seq: u64,
     pub(crate) subscription_refresh_seq: HashMap<String, u64>,
     pub(crate) last_subscription_refresh: Option<Instant>,
+    pub(crate) last_subscription_refresh_wall: Option<jiff::Timestamp>,
     pub(crate) subscription_refresh_retry_at: Option<Instant>,
     pub(crate) subscription_refresh_backoff: Duration,
     pub(crate) pending_restart_subscription: Option<String>,
     pub(crate) pending_refresh_apply: Option<PendingRefreshApply>,
+    pub(crate) apply_retry_at: Option<Instant>,
+    pub(crate) suspect_refresh: Option<SuspectRefresh>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +100,201 @@ pub(super) fn subscription_apply_reason(
 }
 
 impl App {
+    fn subscription_fetch_options(&self) -> FetchOptions {
+        let proxy_fallback = if self.proxy_runtime.status == ProxyStatus::Running
+            && self.proxy_runtime.active_plan_verified
+        {
+            self.proxy_runtime
+                .proxy
+                .as_ref()
+                .map(|proxy| subscription::ProxyFallback {
+                    port: proxy.port,
+                    auth: proxy.lan_auth.clone(),
+                })
+        } else {
+            None
+        };
+        FetchOptions {
+            proxy_fallback,
+            ..FetchOptions::default()
+        }
+    }
+
+    fn subscription_guard_bypassed(&self) -> bool {
+        self.proxy_runtime.status == ProxyStatus::Running
+            && (self.health.no_node_level > 0 || self.health.failures >= HEALTH_FAILURE_THRESHOLD)
+    }
+
+    fn suspicious_subscription_sources(
+        &self,
+        candidate: &[SubscriptionRuntime],
+    ) -> Vec<SuspectSource> {
+        if self.subscription_guard_bypassed() {
+            return Vec::new();
+        }
+        let previous: HashMap<&str, &SubscriptionRuntime> = self
+            .subscription_state
+            .subscriptions
+            .iter()
+            .filter(|runtime| runtime.config.enabled && !runtime.nodes.is_empty())
+            .map(|runtime| (runtime.config.id.as_str(), runtime))
+            .collect();
+        let mut suspicious = Vec::new();
+        for runtime in candidate
+            .iter()
+            .filter(|runtime| runtime.config.enabled && runtime.error.is_none())
+        {
+            let Some(old) = previous.get(runtime.config.id.as_str()) else {
+                continue;
+            };
+            let old_nodes = old.nodes.len();
+            let new_nodes = runtime.nodes.len();
+            if old_nodes >= 2 && new_nodes < 2 {
+                suspicious.push(SuspectSource {
+                    id: runtime.config.id.clone(),
+                    name: runtime.config.name.clone(),
+                });
+                continue;
+            }
+            if old_nodes >= SUSPECT_SHRINK_DIVISOR
+                && new_nodes.saturating_mul(SUSPECT_SHRINK_DIVISOR) <= old_nodes
+            {
+                suspicious.push(SuspectSource {
+                    id: runtime.config.id.clone(),
+                    name: runtime.config.name.clone(),
+                });
+                continue;
+            }
+            let old_auto = crate::selection::filter_node_tags(
+                &old.nodes,
+                &self.config.keywords_include,
+                &self.config.keywords_exclude,
+            )
+            .len();
+            let new_auto = crate::selection::filter_node_tags(
+                &runtime.nodes,
+                &self.config.keywords_include,
+                &self.config.keywords_exclude,
+            )
+            .len();
+            if old_auto >= 2 && new_auto < 2 {
+                suspicious.push(SuspectSource {
+                    id: runtime.config.id.clone(),
+                    name: runtime.config.name.clone(),
+                });
+                continue;
+            }
+            let new_total = new_nodes.saturating_add(runtime.unsupported_count);
+            let old_total = old_nodes.saturating_add(old.unsupported_count);
+            if new_total > 0
+                && runtime.unsupported_count.saturating_mul(100)
+                    >= new_total.saturating_mul(SUSPECT_UNSUPPORTED_PERCENT)
+                && (old_total == 0
+                    || old.unsupported_count.saturating_mul(100) < old_total.saturating_mul(25))
+            {
+                suspicious.push(SuspectSource {
+                    id: runtime.config.id.clone(),
+                    name: runtime.config.name.clone(),
+                });
+            }
+        }
+        suspicious
+    }
+
+    pub(super) fn handle_suspicious_subscription_result(
+        &mut self,
+        candidate: &[SubscriptionRuntime],
+        full_batch: bool,
+    ) -> bool {
+        if self.subscription_state.suspect_refresh.is_some() && !full_batch {
+            self.logger.app(
+                LogLevel::Info,
+                "partial subscription refresh deferred until the pending full recheck",
+            );
+            return true;
+        }
+        let suspicious = self.suspicious_subscription_sources(candidate);
+        if suspicious.is_empty() {
+            if self.subscription_state.suspect_refresh.take().is_some() {
+                self.logger.app(
+                    LogLevel::Info,
+                    "subscription suspect guard cleared; the new result is within expected bounds",
+                );
+            }
+            return false;
+        }
+        if let Some(previous) = self.subscription_state.suspect_refresh.as_ref() {
+            let mut previous_ids: Vec<&str> = previous
+                .sources
+                .iter()
+                .map(|source| source.id.as_str())
+                .collect();
+            let mut current_ids: Vec<&str> =
+                suspicious.iter().map(|source| source.id.as_str()).collect();
+            previous_ids.sort_unstable();
+            current_ids.sort_unstable();
+            if previous_ids != current_ids {
+                self.logger.app(
+                    LogLevel::Warn,
+                    format!(
+                        "subscription suspect sources changed; restarting confirmation for {}",
+                        suspect_names(&suspicious)
+                    ),
+                );
+                self.subscription_state.suspect_refresh = Some(SuspectRefresh {
+                    retry_at: Instant::now() + SUSPECT_REFRESH_DELAY,
+                    sources: suspicious,
+                });
+                self.notify(self.text().msg_subscription_suspect);
+                return true;
+            }
+            self.subscription_state.suspect_refresh = None;
+            self.logger.app(
+                LogLevel::Warn,
+                format!(
+                    "subscription suspect change confirmed on the second fetch: {}",
+                    suspect_names(&suspicious)
+                ),
+            );
+            self.notify(self.text().msg_subscription_suspect_confirmed);
+            return false;
+        }
+        self.subscription_state.suspect_refresh = Some(SuspectRefresh {
+            retry_at: Instant::now() + SUSPECT_REFRESH_DELAY,
+            sources: suspicious.clone(),
+        });
+        self.logger.app(
+            LogLevel::Warn,
+            format!(
+                "subscription node-set anomaly held for confirmation: {}; keeping the previous nodes",
+                suspect_names(&suspicious)
+            ),
+        );
+        self.notify(self.text().msg_subscription_suspect);
+        true
+    }
+
+    pub(super) fn refresh_suspect_subscription_if_due(&mut self) {
+        if self.config.enabled_subscriptions().next().is_none() {
+            self.subscription_state.suspect_refresh = None;
+            return;
+        }
+        let Some(suspect) = self.subscription_state.suspect_refresh.as_ref() else {
+            return;
+        };
+        if Instant::now() < suspect.retry_at || self.subscription_state.refreshing_subscriptions {
+            return;
+        }
+        self.logger.app(
+            LogLevel::Info,
+            format!(
+                "rechecking suspicious subscription result: {}",
+                suspect_names(&suspect.sources)
+            ),
+        );
+        self.refresh_subscriptions();
+    }
+
     pub(super) fn refresh_subscriptions(&mut self) {
         if self.subscription_state.refreshing_subscriptions {
             return;
@@ -94,6 +313,7 @@ impl App {
                 .insert(config.id.clone(), seq);
         }
         let previous = self.subscription_state.subscriptions.clone();
+        let options = self.subscription_fetch_options();
         let tx = self.events_tx.clone();
         let logger = self.logger.clone();
         self.spawn_guarded(BackgroundTask::SubscriptionRefresh, async move {
@@ -101,14 +321,14 @@ impl App {
                 LogLevel::Info,
                 format!("refreshing {} subscriptions", configs.len()),
             );
-            let runtimes =
-                subscription::refresh_all(&configs, &FetchOptions::default(), &previous).await;
-            let _ = tx.send(AppEvent::Subscriptions { seq, runtimes });
+            let runtimes = subscription::refresh_all(&configs, &options, &previous).await;
+            let _ = tx.send(AppEvent::Subscriptions { seq, runtimes }).await;
         });
     }
 
     pub(super) fn subscription_refresh_due(&self) -> bool {
         if self.subscription_state.refreshing_subscriptions
+            || self.subscription_state.suspect_refresh.is_some()
             || self.config.subscription_refresh_hours == 0
             || self.config.enabled_subscriptions().next().is_none()
         {
@@ -120,13 +340,25 @@ impl App {
         }
         let interval =
             Duration::from_secs(self.config.subscription_refresh_hours.saturating_mul(3600));
-        self.subscription_state
+        let monotonic_due = self
+            .subscription_state
             .last_subscription_refresh
-            .is_none_or(|last| last.elapsed() >= interval)
+            .is_none_or(|last| last.elapsed() >= interval);
+        let wall_due = self
+            .subscription_state
+            .last_subscription_refresh_wall
+            .is_some_and(|last| {
+                jiff::Timestamp::now()
+                    .as_second()
+                    .saturating_sub(last.as_second())
+                    >= interval.as_secs() as i64
+            });
+        monotonic_due || wall_due
     }
 
     pub(super) fn subscription_refresh_succeeded(&mut self) {
         self.subscription_state.last_subscription_refresh = Some(Instant::now());
+        self.subscription_state.last_subscription_refresh_wall = Some(jiff::Timestamp::now());
         self.subscription_state.subscription_refresh_retry_at = None;
         self.subscription_state.subscription_refresh_backoff = SUBSCRIPTION_REFRESH_MIN_BACKOFF;
     }
@@ -144,8 +376,38 @@ impl App {
     }
 
     pub(super) fn schedule_subscription_retry(&mut self) {
-        self.subscription_state.subscription_refresh_retry_at =
-            Some(Instant::now() + self.subscription_state.subscription_refresh_backoff);
+        let mut delay = self.subscription_state.subscription_refresh_backoff;
+        let mut retry_after = None;
+        for runtime in self
+            .subscription_state
+            .subscriptions
+            .iter()
+            .filter(|runtime| runtime.config.enabled && runtime.error.is_some())
+        {
+            if let Some(seconds) = runtime.retry_after_secs {
+                retry_after =
+                    Some(retry_after.map_or(seconds, |current: u64| current.max(seconds)));
+            }
+            match runtime.error_kind {
+                Some(
+                    subscription::SubscriptionErrorKind::Auth
+                    | subscription::SubscriptionErrorKind::NotFound,
+                ) => delay = delay.max(Duration::from_secs(60 * 60)),
+                Some(subscription::SubscriptionErrorKind::RateLimited) => {
+                    delay = delay.max(Duration::from_secs(5 * 60));
+                }
+                Some(subscription::SubscriptionErrorKind::Server) => {
+                    delay = delay.max(Duration::from_secs(5 * 60));
+                }
+                _ => {}
+            }
+        }
+        if let Some(seconds) = retry_after {
+            delay = delay.max(Duration::from_secs(seconds));
+        } else {
+            delay = delay.min(SUBSCRIPTION_REFRESH_MAX_BACKOFF);
+        }
+        self.subscription_state.subscription_refresh_retry_at = Some(Instant::now() + delay);
         self.subscription_state.subscription_refresh_backoff =
             (self.subscription_state.subscription_refresh_backoff * 2)
                 .min(SUBSCRIPTION_REFRESH_MAX_BACKOFF);
@@ -155,12 +417,8 @@ impl App {
         if self.proxy_runtime.topology.is_empty() {
             return SubscriptionDiff::default();
         }
-        let next: HashSet<&str> = self
-            .metrics_state
-            .nodes
-            .iter()
-            .map(|node| node.tag.as_str())
-            .collect();
+        let latest_nodes = merge_nodes(&self.subscription_state.subscriptions);
+        let next: HashSet<&str> = latest_nodes.iter().map(|node| node.tag.as_str()).collect();
         let live: HashSet<&str> = self
             .proxy_runtime
             .topology
@@ -168,7 +426,10 @@ impl App {
             .iter()
             .map(String::as_str)
             .collect();
-        let auto_now: HashSet<String> = self.auto_candidate_tags().into_iter().collect();
+        let auto_now: HashSet<String> = self
+            .auto_candidate_tags_for(&latest_nodes)
+            .into_iter()
+            .collect();
         SubscriptionDiff {
             added: next.difference(&live).count(),
             removed: live.difference(&next).count(),
@@ -213,12 +474,24 @@ impl App {
     }
 
     pub(super) fn maybe_apply_subscription_changes(&mut self) {
+        if self
+            .subscription_state
+            .apply_retry_at
+            .is_some_and(|at| at > Instant::now())
+        {
+            return;
+        }
+        self.subscription_state.apply_retry_at = None;
         let Some(pending) = self.subscription_state.pending_refresh_apply.as_ref() else {
             return;
         };
         let (diff, since, wait_logged) = (pending.diff, pending.since, pending.wait_logged);
         if self.proxy_runtime.proxy.is_none() || self.proxy_runtime.status != ProxyStatus::Running {
             self.subscription_state.pending_refresh_apply = None;
+            if self.proxy_runtime.status == ProxyStatus::Failed {
+                self.maybe_enable_emergency_all("subscription apply while proxy failed");
+                self.retry_proxy_soon();
+            }
             self.logger.app(
                 LogLevel::Info,
                 "subscription apply pending cleared: proxy not running",
@@ -469,6 +742,7 @@ impl App {
         self.subscription_state
             .subscription_refresh_seq
             .insert(config.id.clone(), seq);
+        let options = self.subscription_fetch_options();
         let tx = self.events_tx.clone();
         let logger = self.logger.clone();
         self.spawn_guarded(BackgroundTask::Other, async move {
@@ -476,10 +750,10 @@ impl App {
                 LogLevel::Info,
                 format!("refreshing subscription {}", config.name),
             );
-            let runtime =
-                subscription::refresh_one(config, &FetchOptions::default(), previous.as_ref())
-                    .await;
-            let _ = tx.send(AppEvent::SubscriptionUpdated { seq, runtime });
+            let runtime = subscription::refresh_one(config, &options, previous.as_ref()).await;
+            let _ = tx
+                .send(AppEvent::SubscriptionUpdated { seq, runtime })
+                .await;
         });
     }
 }

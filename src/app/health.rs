@@ -19,6 +19,7 @@ pub(super) struct HealthState {
     pub(super) recovery_in_flight: bool,
     pub(super) last_recovery: Option<Instant>,
     pub(super) pause_until: Option<Instant>,
+    pub(super) switch_budget_paused: bool,
     pub(super) no_node_level: u8,
     pub(super) recovery_refresh_pending: bool,
     pub(super) last_recovery_refresh: Option<Instant>,
@@ -122,11 +123,13 @@ impl App {
                     format!("health probe unavailable for {tag}: no target produced a result"),
                 );
             }
-            let _ = tx.send(AppEvent::HealthProbe {
-                generation,
-                tag,
-                outcome,
-            });
+            let _ = tx
+                .send(AppEvent::HealthProbe {
+                    generation,
+                    tag,
+                    outcome,
+                })
+                .await;
         });
     }
 
@@ -154,6 +157,7 @@ impl App {
             .min(HEALTH_NO_NODE_BACKOFF_SECS.len().saturating_sub(1));
         self.health.pause_until =
             Some(Instant::now() + Duration::from_secs(HEALTH_NO_NODE_BACKOFF_SECS[index]));
+        self.health.switch_budget_paused = false;
         self.health.no_node_level = self
             .health
             .no_node_level
@@ -170,6 +174,7 @@ impl App {
         self.health.fast_probe_pending = false;
         self.health.recovery_in_flight = false;
         self.health.pause_until = None;
+        self.health.switch_budget_paused = false;
         self.health.last_probe = None;
         self.health.no_node_level = 0;
         self.health.recovery_refresh_pending = false;
@@ -317,26 +322,30 @@ impl App {
                         if let Some(delay) = delay {
                             healthy.push((tag.clone(), delay));
                         }
-                        let _ = tx.send(AppEvent::NodeDelay {
-                            epoch,
-                            tag,
-                            delay,
-                            failed,
-                            clear_testing: false,
-                        });
+                        let _ = tx
+                            .send(AppEvent::NodeDelay {
+                                epoch,
+                                tag,
+                                delay,
+                                failed,
+                                clear_testing: false,
+                            })
+                            .await;
                     }
                 }
                 if !healthy.is_empty() {
                     break;
                 }
             }
-            let _ = tx.send(AppEvent::RecoveryProbe {
-                epoch,
-                generation,
-                trigger,
-                healthy,
-                had_node_failure,
-            });
+            let _ = tx
+                .send(AppEvent::RecoveryProbe {
+                    epoch,
+                    generation,
+                    trigger,
+                    healthy,
+                    had_node_failure,
+                })
+                .await;
         });
         self.health.recovery_task = Some(task);
     }
@@ -352,6 +361,7 @@ impl App {
     fn pause_for_switch_budget(&mut self, now: Instant) {
         self.health.auto_switch_times.clear();
         self.health.pause_until = Some(now + AUTO_SWITCH_PAUSE);
+        self.health.switch_budget_paused = true;
         self.logger.app(
             LogLevel::Warn,
             format!(

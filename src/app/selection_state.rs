@@ -15,6 +15,7 @@ pub(crate) struct SelectionState {
     pub(crate) pending_selection: Option<PendingSelection>,
     pub(crate) pending_start: BTreeSet<u64>,
     pub(crate) pending_auto_start: bool,
+    pub(crate) emergency_all: bool,
 }
 
 impl Default for SelectionState {
@@ -26,6 +27,7 @@ impl Default for SelectionState {
             pending_selection: None,
             pending_start: BTreeSet::new(),
             pending_auto_start: false,
+            emergency_all: false,
         }
     }
 }

@@ -40,7 +40,7 @@ impl App {
                 .latest_version(&config)
                 .await
                 .map_err(|err| err.to_string());
-            let _ = tx.send(AppEvent::UpdateCheckDone(result));
+            let _ = tx.send(AppEvent::UpdateCheckDone(result)).await;
         });
     }
 
@@ -76,7 +76,7 @@ impl App {
                 .rollback(&logger)
                 .await
                 .map_err(|err| err.to_string());
-            let _ = tx.send(AppEvent::RollbackDone(result));
+            let _ = tx.send(AppEvent::RollbackDone(result)).await;
         });
     }
 
@@ -113,7 +113,7 @@ impl App {
                 .download_latest(&config, &logger)
                 .await
                 .map_err(|err| err.to_string());
-            let _ = tx.send(AppEvent::DownloadDone(result));
+            let _ = tx.send(AppEvent::DownloadDone(result)).await;
         });
     }
 
@@ -151,7 +151,7 @@ impl App {
                 .install_from_inbox(&path, &logger)
                 .await
                 .map_err(|err| err.to_string());
-            let _ = tx.send(AppEvent::InstallDone(result));
+            let _ = tx.send(AppEvent::InstallDone(result)).await;
         });
     }
 }

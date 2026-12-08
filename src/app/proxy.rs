@@ -1,11 +1,20 @@
 use super::*;
 
 #[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PlanSource {
+    pub(crate) id: String,
+    pub(crate) url_hash: String,
+    pub(crate) nodes: Vec<Node>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct StartPlan {
     pub(crate) config: Config,
     pub(crate) nodes: Vec<Node>,
     pub(crate) preferred: Option<String>,
     pub(crate) binary_identity: Option<String>,
+    pub(crate) sources: Vec<PlanSource>,
+    pub(crate) emergency_all: bool,
 }
 
 #[derive(Debug, Default)]
@@ -86,6 +95,8 @@ pub(crate) struct ProxyRuntime {
     pub(crate) topology: RuntimeTopology,
     pub(crate) last_running_plan: Option<StartPlan>,
     pub(crate) restart_fallback_plan: Option<StartPlan>,
+    pub(crate) active_plan_verified: bool,
+    pub(crate) last_canary_at: Option<Instant>,
     pub(crate) epoch: u64,
 }
 
@@ -106,6 +117,8 @@ impl Default for ProxyRuntime {
             topology: RuntimeTopology::default(),
             last_running_plan: None,
             restart_fallback_plan: None,
+            active_plan_verified: false,
+            last_canary_at: None,
             epoch: 0,
         }
     }
@@ -129,10 +142,15 @@ impl App {
     }
 
     pub(super) fn auto_restart_after_change(&mut self) -> bool {
+        self.clear_emergency_all_if_matched();
         if self.proxy_runtime.restart_phase.in_progress() {
             return false;
         }
         if self.proxy_runtime.status != ProxyStatus::Running || self.proxy_runtime.proxy.is_none() {
+            if self.proxy_runtime.status == ProxyStatus::Failed {
+                self.maybe_enable_emergency_all("configuration change");
+                self.retry_proxy_soon();
+            }
             return false;
         }
         if self
@@ -150,6 +168,14 @@ impl App {
             self.notify(self.text().no_nodes);
             return false;
         }
+        if self.auto_candidate_tags().is_empty()
+            && self.maybe_enable_emergency_all("subscription or health recovery")
+        {
+            self.logger.app(
+                LogLevel::Warn,
+                "falling back to all nodes after the last verified plan lost its candidates",
+            );
+        }
         let filtered = self.auto_candidate_tags();
         if filtered.is_empty() {
             self.ui_state.last_error = Some(self.text().no_matching_nodes.to_string());
@@ -164,12 +190,86 @@ impl App {
         // would keep invalidating restart preflights.
         let mut nodes = self.metrics_state.nodes.clone();
         nodes.sort_by(|left, right| left.tag.cmp(&right.tag));
+        let active_tags: HashSet<&str> = nodes.iter().map(|node| node.tag.as_str()).collect();
+        let mut sources = if self.startup_lkg_active && !self.last_good.sources.is_empty() {
+            self.last_good
+                .sources
+                .iter()
+                .map(|source| {
+                    let mut source_nodes: Vec<Node> = source
+                        .nodes
+                        .iter()
+                        .filter(|node| active_tags.contains(node.tag.as_str()))
+                        .cloned()
+                        .collect();
+                    source_nodes.sort_by(|left, right| left.tag.cmp(&right.tag));
+                    PlanSource {
+                        id: source.id.clone(),
+                        url_hash: source.url_hash.clone(),
+                        nodes: source_nodes,
+                    }
+                })
+                .filter(|source| !source.nodes.is_empty())
+                .collect::<Vec<_>>()
+        } else {
+            self.subscription_state
+                .subscriptions
+                .iter()
+                .filter(|runtime| runtime.config.enabled)
+                .map(|runtime| {
+                    let mut source_nodes: Vec<Node> = runtime
+                        .nodes
+                        .iter()
+                        .filter(|node| active_tags.contains(node.tag.as_str()))
+                        .cloned()
+                        .collect();
+                    source_nodes.sort_by(|left, right| left.tag.cmp(&right.tag));
+                    PlanSource {
+                        id: runtime.config.id.clone(),
+                        url_hash: runtime
+                            .source_url_hash
+                            .clone()
+                            .unwrap_or_else(|| subscription::cache::url_hash(&runtime.config.url)),
+                        nodes: source_nodes,
+                    }
+                })
+                .filter(|source| !source.nodes.is_empty())
+                .collect::<Vec<_>>()
+        };
+        sources.sort_by(|left, right| left.id.cmp(&right.id));
         StartPlan {
             config: self.config.clone(),
             nodes,
             preferred: self.selection_state.preferred_node.clone(),
             binary_identity: self.binary_identity(),
+            sources,
+            emergency_all: self.selection_state.emergency_all,
         }
+    }
+
+    pub(super) fn safe_fallback_plan(&self, desired: &StartPlan) -> Option<StartPlan> {
+        let previous = self.proxy_runtime.last_running_plan.as_ref()?;
+        if previous.nodes == desired.nodes {
+            return None;
+        }
+        let previous_tags: HashSet<&str> = previous
+            .nodes
+            .iter()
+            .map(|node| node.tag.as_str())
+            .collect();
+        Some(StartPlan {
+            // Never restore an older security configuration. Only the node set
+            // and its source metadata are rolled back.
+            config: desired.config.clone(),
+            nodes: previous.nodes.clone(),
+            preferred: desired
+                .preferred
+                .clone()
+                .filter(|tag| previous_tags.contains(tag.as_str())),
+            binary_identity: desired.binary_identity.clone(),
+            sources: previous.sources.clone(),
+            emergency_all: desired.emergency_all,
+        })
     }
 
     pub(super) fn binary_identity(&self) -> Option<String> {
@@ -223,11 +323,13 @@ impl App {
             )
             .await
             .map_err(|err| err.to_string());
-            let _ = tx.send(AppEvent::PreflightDone {
-                id,
-                plan: Box::new(plan),
-                result,
-            });
+            let _ = tx
+                .send(AppEvent::PreflightDone {
+                    id,
+                    plan: Box::new(plan),
+                    result,
+                })
+                .await;
         });
         true
     }
@@ -294,8 +396,46 @@ impl App {
     }
 
     pub(super) fn start_proxy(&mut self) -> Result<(), String> {
+        if matches!(
+            self.proxy_runtime.status,
+            ProxyStatus::Failed | ProxyStatus::Stopped
+        ) && self.auto_candidate_tags().is_empty()
+            && self.maybe_enable_emergency_all("proxy recovery")
+        {
+            self.logger.app(
+                LogLevel::Warn,
+                "proxy recovery is using the one-shot emergency-all candidate set",
+            );
+        }
         let plan = self.current_start_plan();
-        self.start_proxy_with_plan(plan, None)
+        let fallback = self.safe_fallback_plan(&plan);
+        self.start_proxy_with_plan(plan, fallback)
+    }
+
+    pub(super) fn promote_latest_cache_after_lkg_failure(&mut self) -> bool {
+        if !self.startup_lkg_active {
+            return false;
+        }
+        self.startup_lkg_active = false;
+        let latest = merge_nodes(&self.subscription_state.subscriptions);
+        if latest.is_empty() {
+            return false;
+        }
+        let current: HashSet<&str> = self
+            .metrics_state
+            .nodes
+            .iter()
+            .map(|node| node.tag.as_str())
+            .collect();
+        if latest.len() == current.len()
+            && latest
+                .iter()
+                .all(|node| current.contains(node.tag.as_str()))
+        {
+            return false;
+        }
+        self.recompute_nodes();
+        true
     }
 
     pub(super) fn start_proxy_with_plan(
@@ -316,11 +456,15 @@ impl App {
             self.switch_page(Page::Subscriptions);
             return Err(self.text().no_nodes.to_string());
         }
-        let filtered = crate::selection::filter_node_tags(
-            &plan.nodes,
-            &plan.config.keywords_include,
-            &plan.config.keywords_exclude,
-        );
+        let filtered = if plan.emergency_all {
+            plan.nodes.iter().map(|node| node.tag.clone()).collect()
+        } else {
+            crate::selection::filter_node_tags(
+                &plan.nodes,
+                &plan.config.keywords_include,
+                &plan.config.keywords_exclude,
+            )
+        };
         if filtered.is_empty() {
             self.ui_state.last_error = Some(self.text().no_matching_nodes.to_string());
             return Err(self.text().no_matching_nodes.to_string());
@@ -347,11 +491,13 @@ impl App {
             let result = supervisor::start(&paths, &config, &nodes, &logger, preferred.as_deref())
                 .await
                 .map_err(|err| err.to_string());
-            let _ = tx.send(AppEvent::ProxyStarted {
-                epoch,
-                plan: Box::new(start_plan),
-                result,
-            });
+            let _ = tx
+                .send(AppEvent::ProxyStarted {
+                    epoch,
+                    plan: Box::new(start_plan),
+                    result,
+                })
+                .await;
         });
         if let Some(previous) = self.proxy_runtime.start_task.replace(task) {
             previous.abort();
@@ -359,29 +505,70 @@ impl App {
         Ok(())
     }
 
+    fn restart_base_delay(attempt: u32) -> u64 {
+        if (attempt as usize) < RESTART_DELAYS.len() {
+            RESTART_DELAYS[attempt as usize]
+        } else {
+            let index = (attempt as usize)
+                .saturating_sub(RESTART_DELAYS.len())
+                .min(DEGRADED_RESTART_DELAYS.len() - 1);
+            DEGRADED_RESTART_DELAYS[index]
+        }
+    }
+
+    fn restart_jitter(base: u64) -> u64 {
+        if base < 30 {
+            return 0;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.subsec_nanos() as u64)
+            .unwrap_or(0);
+        nanos % (base / 10 + 1)
+    }
+
     pub(super) fn schedule_restart(&mut self) {
-        if self.proxy_runtime.restart_attempts >= MAX_RESTART_ATTEMPTS {
-            self.proxy_runtime.restart_at = None;
-            self.notify(self.text().msg_restart_paused);
-            self.logger
-                .app(LogLevel::Error, "restart paused after 5 failures");
+        let attempt = self.proxy_runtime.restart_attempts;
+        let base = Self::restart_base_delay(attempt);
+        let delay = base.saturating_add(Self::restart_jitter(base));
+        self.proxy_runtime.restart_attempts = attempt.saturating_add(1);
+        self.proxy_runtime.restart_at = Some(Instant::now() + Duration::from_secs(delay));
+        let degraded = attempt >= MAX_RESTART_ATTEMPTS;
+        if attempt == MAX_RESTART_ATTEMPTS {
+            self.notify(self.text().msg_restart_degraded);
+        } else {
+            self.notify(format!(
+                "{}: {delay}s (#{})",
+                self.text().msg_restart_scheduled,
+                self.proxy_runtime.restart_attempts
+            ));
+        }
+        self.logger.app(
+            if degraded {
+                LogLevel::Error
+            } else {
+                LogLevel::Warn
+            },
+            format!(
+                "restart scheduled in {delay}s (attempt {}; {} mode)",
+                self.proxy_runtime.restart_attempts,
+                if degraded { "degraded" } else { "fast" }
+            ),
+        );
+    }
+
+    pub(super) fn retry_proxy_soon(&mut self) {
+        if self.proxy_runtime.status != ProxyStatus::Failed
+            || self.proxy_runtime.proxy.is_some()
+            || self.proxy_runtime.restart_phase.in_progress()
+        {
             return;
         }
-        let delay = RESTART_DELAYS[self.proxy_runtime.restart_attempts as usize];
-        self.proxy_runtime.restart_attempts += 1;
-        self.proxy_runtime.restart_at = Some(Instant::now() + Duration::from_secs(delay));
-        self.notify(format!(
-            "{}: {}s (#{})",
-            self.text().msg_restart_scheduled,
-            delay,
-            self.proxy_runtime.restart_attempts
-        ));
+        self.proxy_runtime.restart_attempts = 0;
+        self.proxy_runtime.restart_at = Some(Instant::now());
         self.logger.app(
-            LogLevel::Warn,
-            format!(
-                "restart scheduled in {delay}s (attempt {}/{MAX_RESTART_ATTEMPTS})",
-                self.proxy_runtime.restart_attempts
-            ),
+            LogLevel::Info,
+            "proxy retry accelerated after a configuration or subscription change",
         );
     }
 
@@ -422,7 +609,7 @@ impl App {
             let tx = self.events_tx.clone();
             let task = self.spawn_guarded_handle(BackgroundTask::ProxyStop, async move {
                 supervisor::stop(proxy, &logger).await;
-                let _ = tx.send(AppEvent::ProxyStopped { epoch });
+                let _ = tx.send(AppEvent::ProxyStopped { epoch }).await;
             });
             if let Some(previous) = self.proxy_runtime.stop_task.replace(task) {
                 previous.abort();

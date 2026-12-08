@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
@@ -29,6 +30,8 @@ struct CachedSubscription {
     nodes: Vec<Node>,
     #[serde(default)]
     unsupported_count: usize,
+    #[serde(default)]
+    unsupported_reasons: BTreeMap<String, usize>,
 }
 
 // Borrowed mirror of CacheFile so saving neither clones nodes nor builds a full JSON string.
@@ -45,6 +48,7 @@ struct CachedSubscriptionRef<'a> {
     last_updated: Option<&'a str>,
     nodes: &'a [Node],
     unsupported_count: usize,
+    unsupported_reasons: &'a BTreeMap<String, usize>,
 }
 
 pub fn load(path: &Path, configs: &[SubscriptionConfig]) -> Vec<SubscriptionRuntime> {
@@ -77,8 +81,12 @@ pub fn load(path: &Path, configs: &[SubscriptionConfig]) -> Vec<SubscriptionRunt
                 source_url_hash: Some(cached.url_hash),
                 nodes,
                 unsupported_count: cached.unsupported_count,
+                unsupported_reasons: cached.unsupported_reasons,
                 last_updated: cached.last_updated,
                 error: None,
+                error_kind: None,
+                retry_after_secs: None,
+                fetched_via_proxy: false,
                 stale: true,
             })
         })
@@ -105,6 +113,7 @@ pub fn save(path: &Path, runtimes: &[SubscriptionRuntime]) -> std::io::Result<()
                 last_updated: runtime.last_updated.as_deref(),
                 nodes: &runtime.nodes,
                 unsupported_count: runtime.unsupported_count,
+                unsupported_reasons: &runtime.unsupported_reasons,
             })
             .collect(),
     };
@@ -116,7 +125,7 @@ pub fn save(path: &Path, runtimes: &[SubscriptionRuntime]) -> std::io::Result<()
     })
 }
 
-pub(super) fn url_hash(url: &str) -> String {
+pub(crate) fn url_hash(url: &str) -> String {
     crate::hex::encode(ring::digest::digest(&ring::digest::SHA256, url.as_bytes()).as_ref())
 }
 
@@ -153,8 +162,12 @@ mod tests {
             source_url_hash: None,
             nodes: vec![node],
             unsupported_count: 0,
+            unsupported_reasons: std::collections::BTreeMap::new(),
             last_updated: Some("2026-10-29 10:00:00".to_string()),
             error: None,
+            error_kind: None,
+            retry_after_secs: None,
+            fetched_via_proxy: false,
             stale: false,
         }
     }

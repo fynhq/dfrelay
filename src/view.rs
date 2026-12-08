@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -86,18 +86,89 @@ impl ConfigView {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DataPlaneStatus {
+    #[default]
+    Unknown,
+    Ok,
+    Unverified,
+    Failed,
+    Down,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonSubscriptionStatus {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub node_count: usize,
+    pub unsupported_count: usize,
+    #[serde(default)]
+    pub unsupported_reasons: BTreeMap<String, usize>,
+    pub last_updated: Option<String>,
+    pub stale: bool,
+    pub error: Option<String>,
+    #[serde(default)]
+    pub error_kind: Option<String>,
+    #[serde(default)]
+    pub fetched_via_proxy: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStatus {
+    #[serde(default = "status_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub daemon_running: bool,
     pub pid: u32,
     pub managed: bool,
     #[serde(default)]
     pub service: Option<ServiceIdentity>,
     pub proxy: ProxyStatus,
     pub uptime_secs: u64,
+    #[serde(default)]
+    pub daemon_uptime_secs: u64,
     pub listen: String,
     pub current_node: Option<String>,
     #[serde(default)]
     pub version: String,
+    #[serde(default)]
+    pub data_plane: DataPlaneStatus,
+    #[serde(default)]
+    pub active_plan_verified: bool,
+    #[serde(default)]
+    pub last_canary_age_secs: Option<u64>,
+    #[serde(default)]
+    pub last_good_saved_at: Option<String>,
+    #[serde(default)]
+    pub last_good_error: Option<String>,
+    #[serde(default)]
+    pub last_good_nodes: usize,
+    #[serde(default)]
+    pub last_good_subscriptions: usize,
+    #[serde(default)]
+    pub restart_attempts: u32,
+    #[serde(default)]
+    pub restart_degraded: bool,
+    #[serde(default)]
+    pub next_restart_in_secs: Option<u64>,
+    #[serde(default)]
+    pub next_subscription_retry_in_secs: Option<u64>,
+    #[serde(default)]
+    pub subscription_suspect: bool,
+    #[serde(default)]
+    pub emergency_all: bool,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub subscriptions: Vec<DaemonSubscriptionStatus>,
+    #[serde(default)]
+    pub pending_subscription_apply: Option<SubscriptionApplyView>,
+}
+
+pub const fn status_schema_version() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

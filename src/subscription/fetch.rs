@@ -8,12 +8,20 @@ pub const DEFAULT_USER_AGENT: &str = "clash.meta";
 pub const DEFAULT_MAX_BYTES: usize = 10 * 1024 * 1024;
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REDIRECTS: usize = 5;
+const MAX_RETRY_AFTER_SECS: u64 = 24 * 60 * 60;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyFallback {
+    pub port: u16,
+    pub auth: Option<(String, String)>,
+}
 
 #[derive(Debug, Clone)]
 pub struct FetchOptions {
     pub user_agent: String,
     pub timeout: Duration,
     pub max_bytes: usize,
+    pub proxy_fallback: Option<ProxyFallback>,
 }
 
 impl Default for FetchOptions {
@@ -22,16 +30,26 @@ impl Default for FetchOptions {
             user_agent: DEFAULT_USER_AGENT.to_string(),
             timeout: Duration::from_secs(30),
             max_bytes: DEFAULT_MAX_BYTES,
+            proxy_fallback: None,
         }
     }
+}
+
+#[derive(Debug)]
+pub struct FetchResult {
+    pub body: String,
+    pub via_proxy: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum FetchError {
     #[error("invalid subscription URL")]
     InvalidUrl,
-    #[error("HTTP {0}")]
-    Http(u16),
+    #[error("HTTP {status}")]
+    Http {
+        status: u16,
+        retry_after_secs: Option<u64>,
+    },
     #[error("subscription body is too large")]
     TooLarge,
     #[error("subscription body is empty")]
@@ -46,11 +64,48 @@ pub enum FetchError {
     Request(#[from] reqwest::Error),
 }
 
+impl FetchError {
+    pub fn retry_after_secs(&self) -> Option<u64> {
+        match self {
+            Self::Http {
+                retry_after_secs, ..
+            } => *retry_after_secs,
+            _ => None,
+        }
+    }
+
+    fn allows_proxy_fallback(&self) -> bool {
+        matches!(self, Self::Request(_))
+    }
+}
+
 fn redirect_scheme_allowed(initial_https: bool, scheme: &str) -> bool {
     scheme == "https" || (scheme == "http" && !initial_https)
 }
 
-pub async fn fetch_subscription(url: &str, options: &FetchOptions) -> Result<String, FetchError> {
+pub async fn fetch_subscription(
+    url: &str,
+    options: &FetchOptions,
+) -> Result<FetchResult, FetchError> {
+    match fetch_direct(url, options).await {
+        Ok(body) => Ok(FetchResult {
+            body,
+            via_proxy: false,
+        }),
+        Err(err) if err.allows_proxy_fallback() && options.proxy_fallback.is_some() => {
+            match fetch_via_proxy(url, options).await {
+                Ok(body) => Ok(FetchResult {
+                    body,
+                    via_proxy: true,
+                }),
+                Err(_) => Err(err),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn fetch_direct(url: &str, options: &FetchOptions) -> Result<String, FetchError> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err(FetchError::InvalidUrl);
     }
@@ -78,13 +133,20 @@ pub async fn fetch_subscription(url: &str, options: &FetchOptions) -> Result<Str
         if hop > 0 && addrs.iter().any(|addr| is_blocked_target(&addr.ip())) {
             return Err(FetchError::BlockedRedirect);
         }
-        let response = fetch_hop(&current, options, host, &addrs).await?;
+        let response = fetch_hop(&current, options, host, &addrs, false).await?;
         if response.status().is_redirection() {
+            let retry_after_secs = retry_after_secs(response.headers());
             if hop == MAX_REDIRECTS {
-                return Err(FetchError::Http(response.status().as_u16()));
+                return Err(FetchError::Http {
+                    status: response.status().as_u16(),
+                    retry_after_secs,
+                });
             }
             let Some(location) = response.headers().get(reqwest::header::LOCATION) else {
-                return Err(FetchError::Http(response.status().as_u16()));
+                return Err(FetchError::Http {
+                    status: response.status().as_u16(),
+                    retry_after_secs,
+                });
             };
             let target = current
                 .join(location.to_str().map_err(|_| FetchError::InvalidUrl)?)
@@ -94,7 +156,68 @@ pub async fn fetch_subscription(url: &str, options: &FetchOptions) -> Result<Str
         }
         let status = response.status();
         if !status.is_success() {
-            return Err(FetchError::Http(status.as_u16()));
+            return Err(FetchError::Http {
+                status: status.as_u16(),
+                retry_after_secs: retry_after_secs(response.headers()),
+            });
+        }
+        return read_body(response, options).await;
+    }
+    Err(FetchError::InvalidUrl)
+}
+
+async fn fetch_via_proxy(url: &str, options: &FetchOptions) -> Result<String, FetchError> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(FetchError::InvalidUrl);
+    }
+    let mut current = url::Url::parse(url).map_err(|_| FetchError::InvalidUrl)?;
+    let initial_https = current.scheme() == "https";
+    for hop in 0..=MAX_REDIRECTS {
+        if !redirect_scheme_allowed(initial_https, current.scheme()) {
+            return if initial_https && current.scheme() == "http" {
+                Err(FetchError::InsecureRedirect)
+            } else {
+                Err(FetchError::InvalidUrl)
+            };
+        }
+        let host = current.host().ok_or(FetchError::InvalidUrl)?;
+        let port = current
+            .port_or_known_default()
+            .ok_or(FetchError::InvalidUrl)?;
+        let addrs = match &host {
+            Host::Ipv4(ip) => vec![SocketAddr::new(IpAddr::V4(*ip), port)],
+            Host::Ipv6(ip) => vec![SocketAddr::new(IpAddr::V6(*ip), port)],
+            Host::Domain(domain) => resolve_host(domain, port).await?,
+        };
+        if hop > 0 && addrs.iter().any(|addr| is_blocked_target(&addr.ip())) {
+            return Err(FetchError::BlockedRedirect);
+        }
+        let response = fetch_hop(&current, options, host, &addrs, true).await?;
+        if response.status().is_redirection() {
+            let retry_after_secs = retry_after_secs(response.headers());
+            if hop == MAX_REDIRECTS {
+                return Err(FetchError::Http {
+                    status: response.status().as_u16(),
+                    retry_after_secs,
+                });
+            }
+            let Some(location) = response.headers().get(reqwest::header::LOCATION) else {
+                return Err(FetchError::Http {
+                    status: response.status().as_u16(),
+                    retry_after_secs,
+                });
+            };
+            current = current
+                .join(location.to_str().map_err(|_| FetchError::InvalidUrl)?)
+                .map_err(|_| FetchError::InvalidUrl)?;
+            continue;
+        }
+        let status = response.status();
+        if !status.is_success() {
+            return Err(FetchError::Http {
+                status: status.as_u16(),
+                retry_after_secs: retry_after_secs(response.headers()),
+            });
         }
         return read_body(response, options).await;
     }
@@ -106,12 +229,26 @@ async fn fetch_hop(
     options: &FetchOptions,
     host: Host<&str>,
     addrs: &[SocketAddr],
+    via_proxy: bool,
 ) -> Result<reqwest::Response, FetchError> {
     let mut builder = Client::builder()
-        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(options.timeout)
         .user_agent(&options.user_agent);
+    if via_proxy {
+        let fallback = options
+            .proxy_fallback
+            .as_ref()
+            .ok_or(FetchError::InvalidUrl)?;
+        let mut proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{}", fallback.port))
+            .map_err(|_| FetchError::InvalidUrl)?;
+        if let Some((username, password)) = &fallback.auth {
+            proxy = proxy.basic_auth(username, password);
+        }
+        builder = builder.proxy(proxy);
+    } else {
+        builder = builder.no_proxy();
+    }
     if let Host::Domain(domain) = host {
         builder = builder.resolve_to_addrs(domain, addrs);
     }
@@ -121,6 +258,14 @@ async fn fetch_hop(
         .send()
         .await
         .map_err(redact_request_error)
+}
+
+fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|value| value.min(MAX_RETRY_AFTER_SECS))
 }
 
 async fn read_body(
@@ -194,6 +339,90 @@ async fn resolve_host(host: &str, port: u16) -> Result<Vec<SocketAddr>, FetchErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_mixed_proxy_can_carry_a_request() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buffer)
+                .await
+                .unwrap();
+            tokio::io::AsyncWriteExt::write_all(
+                &mut stream,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            )
+            .await
+            .unwrap();
+        });
+        let options = FetchOptions {
+            proxy_fallback: Some(ProxyFallback { port, auth: None }),
+            ..FetchOptions::default()
+        };
+        let url = url::Url::parse("http://example.com/sub").unwrap();
+        let addrs = [SocketAddr::from(([192, 0, 2, 1], 80))];
+        let response = fetch_hop(&url, &options, Host::Domain("example.com"), &addrs, true)
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn https_requests_use_the_configured_proxy() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (request_tx, request_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 4096];
+            let read = tokio::io::AsyncReadExt::read(&mut stream, &mut buffer)
+                .await
+                .unwrap();
+            let _ = request_tx.send(String::from_utf8_lossy(&buffer[..read]).into_owned());
+            tokio::io::AsyncWriteExt::write_all(
+                &mut stream,
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        });
+        let options = FetchOptions {
+            proxy_fallback: Some(ProxyFallback { port, auth: None }),
+            ..FetchOptions::default()
+        };
+        let url = url::Url::parse("https://example.com/sub").unwrap();
+        let addrs = [SocketAddr::from(([192, 0, 2, 1], 443))];
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            fetch_hop(&url, &options, Host::Domain("example.com"), &addrs, true),
+        )
+        .await;
+        let request = request_rx.await.expect("proxy request");
+        assert!(request.starts_with("CONNECT example.com:443 "), "{request}");
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn parses_retry_after_seconds_with_a_cap() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static("120"),
+        );
+        assert_eq!(retry_after_secs(&headers), Some(120));
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static("9999999"),
+        );
+        assert_eq!(retry_after_secs(&headers), Some(MAX_RETRY_AFTER_SECS));
+    }
 
     #[tokio::test]
     async fn rejects_non_http_url() {

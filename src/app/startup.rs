@@ -56,6 +56,9 @@ impl App {
             }
             return;
         }
+        if client_id.is_none() {
+            self.selection_state.pending_auto_start = true;
+        }
         match self.start_proxy() {
             Ok(()) => {
                 self.selection_state.pending_auto_start = false;

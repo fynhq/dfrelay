@@ -26,21 +26,23 @@ impl App {
                 Some(Ok(())) => {
                     match notice {
                         Some(SelectionNotice::Node) => {
-                            let _ = tx.send(AppEvent::NodeSelected {
-                                tag: target,
-                                generation,
-                            });
+                            let _ = tx
+                                .send(AppEvent::NodeSelected {
+                                    tag: target,
+                                    generation,
+                                })
+                                .await;
                         }
                         Some(SelectionNotice::Auto) => {
-                            let _ = tx.send(AppEvent::AutoSelected { generation });
+                            let _ = tx.send(AppEvent::AutoSelected { generation }).await;
                         }
                         None => {}
                     }
-                    let _ = tx.send(AppEvent::Info(label));
-                    let _ = tx.send(AppEvent::SelectionApplied);
+                    let _ = tx.send(AppEvent::Info(label)).await;
+                    let _ = tx.send(AppEvent::SelectionApplied).await;
                 }
                 Some(Err(err)) => {
-                    let _ = tx.send(AppEvent::Error(err.to_string()));
+                    let _ = tx.send(AppEvent::Error(err.to_string())).await;
                 }
                 None => {}
             }
@@ -104,7 +106,8 @@ impl App {
             PendingSelection::Auto => {
                 let Some(mut target) = self.auto_selection_target() else {
                     let message = self.text().no_matching_nodes.to_string();
-                    let _ = self.events_tx.send(AppEvent::Error(message));
+                    self.ui_state.last_error = Some(message.clone());
+                    self.logger.app(LogLevel::Warn, message);
                     return;
                 };
                 if target == tags::AUTO && !self.proxy_runtime.topology.has_auto_group() {
@@ -139,12 +142,69 @@ impl App {
         self.spawn_selection_put(target, label, true, Some(notice));
     }
 
-    pub(super) fn auto_candidate_tags(&self) -> Vec<String> {
+    pub(super) fn normal_auto_candidate_tags(&self) -> Vec<String> {
         crate::selection::filter_node_tags(
             &self.metrics_state.nodes,
             &self.config.keywords_include,
             &self.config.keywords_exclude,
         )
+    }
+
+    pub(super) fn auto_candidate_tags_for(&self, nodes: &[Node]) -> Vec<String> {
+        if self.selection_state.emergency_all {
+            nodes.iter().map(|node| node.tag.clone()).collect()
+        } else {
+            crate::selection::filter_node_tags(
+                nodes,
+                &self.config.keywords_include,
+                &self.config.keywords_exclude,
+            )
+        }
+    }
+
+    pub(super) fn auto_candidate_tags(&self) -> Vec<String> {
+        self.auto_candidate_tags_for(&self.metrics_state.nodes)
+    }
+
+    fn emergency_allowed(&self) -> bool {
+        self.last_good.loaded
+            && (self.proxy_runtime.status == ProxyStatus::Failed
+                || (self.proxy_runtime.status == ProxyStatus::Stopped
+                    && self.selection_state.pending_auto_start)
+                || (self.proxy_runtime.status == ProxyStatus::Running
+                    && (self.health.no_node_level > 0
+                        || self.health.failures >= HEALTH_FAILURE_THRESHOLD)))
+    }
+
+    pub(super) fn maybe_enable_emergency_all(&mut self, trigger: &str) -> bool {
+        if self.selection_state.emergency_all {
+            return true;
+        }
+        if self.metrics_state.nodes.is_empty()
+            || !self.normal_auto_candidate_tags().is_empty()
+            || !self.emergency_allowed()
+        {
+            return false;
+        }
+        self.selection_state.emergency_all = true;
+        self.selection_state.preferred_node = None;
+        self.selection_state.pending_selection = None;
+        self.logger.app(
+            LogLevel::Warn,
+            format!("no keyword candidates after {trigger}; entering one-shot emergency-all mode"),
+        );
+        self.notify(self.text().msg_subscription_emergency_all);
+        true
+    }
+
+    pub(super) fn clear_emergency_all_if_matched(&mut self) {
+        if self.selection_state.emergency_all && !self.normal_auto_candidate_tags().is_empty() {
+            self.selection_state.emergency_all = false;
+            self.logger.app(
+                LogLevel::Info,
+                "keyword candidates are available again; leaving emergency-all mode",
+            );
+        }
     }
 
     fn auto_selection_target(&self) -> Option<String> {
