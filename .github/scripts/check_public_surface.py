@@ -60,6 +60,7 @@ SECRET_TOKEN = re.compile(
 # Keys ending with "/" match by prefix; exact paths match exactly.
 TREE_ALLOW = {
     "README.md": {"cjk", "secret"},
+    "doc/": {"cjk", "secret"},
     "THIRD_PARTY_NOTICES.md": {"email", "private-doc"},
     "Cargo.lock": {"env-narration"},
     "src/": {"cjk", "secret"},
