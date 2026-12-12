@@ -36,7 +36,7 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `by_address` | `1.2.1` | MIT OR Apache-2.0 |
 | `bytes` | `1.12.2` | MIT |
 | `castaway` | `0.2.4` | MIT |
-| `cc` | `1.13.0` | MIT OR Apache-2.0 |
+| `cc` | `1.14.0` | MIT OR Apache-2.0 |
 | `cfg-if` | `1.0.5` | MIT OR Apache-2.0 |
 | `cfg_aliases` | `0.2.2` | MIT |
 | `chacha20` | `0.10.2` | MIT OR Apache-2.0 |
@@ -48,7 +48,7 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `constant_time_eq` | `0.6.2` | CC0-1.0 OR MIT-0 OR Apache-2.0 |
 | `convert_case` | `0.10.0` | MIT |
 | `core_detect` | `1.0.0` | MIT/Apache-2.0 |
-| `cpufeatures` | `0.3.1` | MIT OR Apache-2.0 |
+| `cpufeatures` | `0.3.2` | MIT OR Apache-2.0 |
 | `crc32fast` | `1.5.6` | MIT OR Apache-2.0 |
 | `critical-section` | `1.2.0` | MIT OR Apache-2.0 |
 | `crossterm` | `0.29.0` | MIT |
@@ -70,7 +70,7 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `errno` | `0.3.15` | MIT OR Apache-2.0 |
 | `fastrand` | `2.5.0` | Apache-2.0 OR MIT |
 | `filetime` | `0.2.30` | MIT/Apache-2.0 |
-| `find-msvc-tools` | `0.1.17` | MIT OR Apache-2.0 |
+| `find-msvc-tools` | `0.1.18` | MIT OR Apache-2.0 |
 | `flate2` | `1.1.11` | MIT OR Apache-2.0 |
 | `foldhash` | `0.2.0` | Zlib |
 | `form_urlencoded` | `1.2.3` | MIT OR Apache-2.0 |
@@ -89,7 +89,7 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `httparse` | `1.10.1` | MIT OR Apache-2.0 |
 | `hyper` | `1.13.1` | MIT |
 | `hyper-rustls` | `0.27.10` | Apache-2.0 OR ISC OR MIT |
-| `hyper-util` | `0.1.21` | MIT |
+| `hyper-util` | `0.1.22` | MIT |
 | `icu_collections` | `2.4.0` | Unicode-3.0 |
 | `icu_locale_core` | `2.4.0` | Unicode-3.0 |
 | `icu_normalizer` | `2.4.0` | Unicode-3.0 |
@@ -101,15 +101,15 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `idna` | `1.1.0` | MIT OR Apache-2.0 |
 | `idna_adapter` | `1.2.2` | Apache-2.0 OR MIT |
 | `if-addrs` | `0.16.0` | MIT OR BSD-3-Clause |
-| `indexmap` | `2.14.2` | Apache-2.0 OR MIT |
+| `indexmap` | `2.15.0` | Apache-2.0 OR MIT |
 | `indoc` | `2.0.8` | MIT OR Apache-2.0 |
 | `instability` | `0.3.14` | MIT |
 | `ipnet` | `2.12.3` | MIT OR Apache-2.0 |
 | `itertools` | `0.14.0` | MIT OR Apache-2.0 |
 | `itoa` | `1.0.19` | MIT OR Apache-2.0 |
-| `jiff` | `1.1.0` | Unlicense OR MIT |
-| `jiff-core` | `1.1.0` | Unlicense OR MIT |
-| `jiff-static` | `1.1.0` | Unlicense OR MIT |
+| `jiff` | `1.1.1` | Unlicense OR MIT |
+| `jiff-core` | `1.1.1` | Unlicense OR MIT |
+| `jiff-static` | `1.1.1` | Unlicense OR MIT |
 | `jiff-tzdb` | `1.0.0` | Unlicense OR MIT |
 | `jiff-tzdb-platform` | `1.0.0` | Unlicense OR MIT |
 | `js-sys` | `0.3.107` | MIT OR Apache-2.0 |
@@ -126,7 +126,7 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `lru` | `0.18.5` | MIT |
 | `lru-slab` | `0.1.3` | MIT OR Apache-2.0 OR Zlib |
 | `memchr` | `2.8.4` | Unlicense OR MIT |
-| `mio` | `1.2.5` | MIT |
+| `mio` | `1.2.6` | MIT |
 | `multiversion_no_op` | `1.0.0` | Apache-2.0 OR MIT |
 | `nix` | `0.32.0` | MIT |
 | `num-conv` | `0.2.2` | MIT OR Apache-2.0 |
@@ -151,7 +151,7 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `quinn-udp` | `0.5.16` | MIT OR Apache-2.0 |
 | `quote` | `1.0.47` | MIT OR Apache-2.0 |
 | `r-efi` | `7.2.0` | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
-| `rand` | `0.10.4` | MIT OR Apache-2.0 |
+| `rand` | `0.10.5` | MIT OR Apache-2.0 |
 | `rand_core` | `0.10.1` | MIT OR Apache-2.0 |
 | `rand_pcg` | `0.10.3` | MIT OR Apache-2.0 |
 | `ratatui` | `0.30.2` | MIT |
@@ -165,17 +165,17 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `rustc-hash` | `2.1.4` | Apache-2.0 OR MIT |
 | `rustc_version` | `0.4.1` | MIT OR Apache-2.0 |
 | `rustix` | `1.1.6` | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
-| `rustls` | `0.23.48` | Apache-2.0 OR ISC OR MIT |
+| `rustls` | `0.23.49` | Apache-2.0 OR ISC OR MIT |
 | `rustls-pki-types` | `1.16.0` | MIT OR Apache-2.0 |
 | `rustls-webpki` | `0.103.17` | ISC |
 | `rustversion` | `1.0.23` | MIT OR Apache-2.0 |
 | `ryu` | `1.0.23` | Apache-2.0 OR BSL-1.0 |
 | `scopeguard` | `1.2.0` | MIT OR Apache-2.0 |
 | `semver` | `1.0.28` | MIT OR Apache-2.0 |
-| `serde` | `1.0.229` | MIT OR Apache-2.0 |
+| `serde` | `1.0.230` | MIT OR Apache-2.0 |
 | `serde-saphyr` | `3.0.0` | MIT OR Apache-2.0 |
-| `serde_core` | `1.0.229` | MIT OR Apache-2.0 |
-| `serde_derive` | `1.0.229` | MIT OR Apache-2.0 |
+| `serde_core` | `1.0.230` | MIT OR Apache-2.0 |
+| `serde_derive` | `1.0.230` | MIT OR Apache-2.0 |
 | `serde_json` | `1.0.157` | MIT OR Apache-2.0 |
 | `serde_spanned` | `1.1.3` | MIT OR Apache-2.0 |
 | `serde_urlencoded` | `0.7.1` | MIT/Apache-2.0 |
@@ -186,7 +186,7 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `simdutf8` | `0.1.5` | MIT OR Apache-2.0 |
 | `slab` | `0.4.12` | MIT |
 | `smallvec` | `1.16.6` | MIT OR Apache-2.0 |
-| `socket2` | `0.6.5` | MIT OR Apache-2.0 |
+| `socket2` | `0.6.7` | MIT OR Apache-2.0 |
 | `stable_deref_trait` | `1.2.1` | MIT OR Apache-2.0 |
 | `static_assertions` | `1.1.0` | MIT OR Apache-2.0 |
 | `strsim` | `0.11.1` | MIT |
@@ -205,7 +205,7 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `time-core` | `0.1.9` | MIT OR Apache-2.0 |
 | `tinystr` | `0.8.5` | Unicode-3.0 |
 | `tinyvec` | `1.13.3` | Zlib OR Apache-2.0 OR MIT |
-| `tokio` | `1.54.1` | MIT |
+| `tokio` | `1.54.2` | MIT |
 | `tokio-macros` | `2.7.2` | MIT |
 | `tokio-rustls` | `0.26.6` | MIT OR Apache-2.0 |
 | `toml` | `1.2.3+spec-1.1.0` | MIT OR Apache-2.0 |
@@ -217,11 +217,11 @@ Where a crate offers a choice of licenses, DFRelay relies on the permissive opti
 | `tower-layer` | `0.3.3` | MIT |
 | `tower-service` | `0.3.3` | MIT |
 | `tracing` | `0.1.44` | MIT |
-| `tracing-core` | `0.1.36` | MIT |
+| `tracing-core` | `0.1.37` | MIT |
 | `try-lock` | `0.2.5` | MIT |
 | `typed-path` | `0.13.0` | MIT OR Apache-2.0 |
 | `unicode-ident` | `1.0.27` | (MIT OR Apache-2.0) AND Unicode-3.0 |
-| `unicode-segmentation` | `1.13.3` | MIT OR Apache-2.0 |
+| `unicode-segmentation` | `1.14.0` | MIT OR Apache-2.0 |
 | `unicode-truncate` | `2.0.1` | MIT OR Apache-2.0 |
 | `unicode-width` | `0.2.3` | MIT OR Apache-2.0 |
 | `untrusted` | `0.9.0` | ISC |
