@@ -24,6 +24,8 @@ pub enum ServiceManager {
     LaunchdSystem,
     SystemdUser,
     SystemdSystem,
+    #[serde(rename = "openrc-system")]
+    OpenRcSystem,
 }
 
 impl ServiceManager {
@@ -33,6 +35,7 @@ impl ServiceManager {
             "launchd-system" => Some(Self::LaunchdSystem),
             "systemd-user" => Some(Self::SystemdUser),
             "systemd-system" => Some(Self::SystemdSystem),
+            "openrc-system" => Some(Self::OpenRcSystem),
             _ => None,
         }
     }
@@ -43,6 +46,7 @@ impl ServiceManager {
             Self::LaunchdSystem => "launchd-system",
             Self::SystemdUser => "systemd-user",
             Self::SystemdSystem => "systemd-system",
+            Self::OpenRcSystem => "openrc-system",
         }
     }
 
@@ -53,7 +57,9 @@ impl ServiceManager {
     fn platform_supported(self) -> bool {
         match self {
             Self::LaunchdGui | Self::LaunchdSystem => cfg!(target_os = "macos"),
-            Self::SystemdUser | Self::SystemdSystem => cfg!(target_os = "linux"),
+            Self::SystemdUser | Self::SystemdSystem | Self::OpenRcSystem => {
+                cfg!(target_os = "linux")
+            }
         }
     }
 }
@@ -175,6 +181,9 @@ impl ServiceIdentity {
             }
             ServiceManager::SystemdSystem => {
                 format!("sudo systemctl {} {}", action.as_str(), self.unit)
+            }
+            ServiceManager::OpenRcSystem => {
+                format!("sudo rc-service {} {}", self.unit, action.as_str())
             }
         }
     }
@@ -320,10 +329,11 @@ pub fn control(
     identity.validate().map_err(ServiceError::Invalid)?;
     ensure_supported(identity, action)?;
     let probe = probe(identity)?;
-    verify_expected_pid(probe, action, expected_pid)?;
+    verify_expected_pid(identity.manager, probe, action, expected_pid)?;
     match identity.manager {
         ServiceManager::LaunchdGui => control_launchd(identity, action, probe),
         ServiceManager::SystemdUser => control_systemd(identity, action, probe),
+        ServiceManager::OpenRcSystem => control_openrc(identity, action, probe),
         _ => Err(ServiceError::Unsupported(format!(
             "automatic service control is not available; run `{}`",
             identity.command_hint(action)
@@ -332,7 +342,9 @@ pub fn control(
 }
 
 fn ensure_supported(identity: &ServiceIdentity, action: ServiceAction) -> Result<(), ServiceError> {
-    if !identity.manager.is_user_scope() {
+    // OpenRC has no user instance; it stays controllable so the service user
+    // (usually root) can manage it without DFRelay ever invoking sudo itself.
+    if !identity.manager.is_user_scope() && identity.manager != ServiceManager::OpenRcSystem {
         return Err(ServiceError::Unsupported(format!(
             "system-level services require elevated privileges; run `{}`",
             identity.command_hint(action)
@@ -357,6 +369,7 @@ fn ensure_supported(identity: &ServiceIdentity, action: ServiceAction) -> Result
 }
 
 fn verify_expected_pid(
+    manager: ServiceManager,
     probe: ProbeState,
     action: ServiceAction,
     expected_pid: Option<u32>,
@@ -366,6 +379,14 @@ fn verify_expected_pid(
     };
     match probe {
         ProbeState::Running { pid: Some(pid), .. } if pid == expected => Ok(()),
+        ProbeState::Running { pid: Some(pid), .. } => Err(ServiceError::PidMismatch {
+            action: action.as_str(),
+            daemon_pid: expected,
+            service_pid: Some(pid),
+        }),
+        // OpenRC exposes no MainPID; the service marker still ties the unit to
+        // this daemon, so an unknown service pid is accepted for it only.
+        ProbeState::Running { pid: None, .. } if manager == ServiceManager::OpenRcSystem => Ok(()),
         ProbeState::Running { pid, .. } => Err(ServiceError::PidMismatch {
             action: action.as_str(),
             daemon_pid: expected,
@@ -384,6 +405,7 @@ fn probe(identity: &ServiceIdentity) -> Result<ProbeState, ServiceError> {
     match identity.manager {
         ServiceManager::LaunchdGui => probe_launchd(identity),
         ServiceManager::SystemdUser => probe_systemd(identity),
+        ServiceManager::OpenRcSystem => probe_openrc(identity),
         _ => Err(ServiceError::Unsupported(
             "automatic service control is not available".into(),
         )),
@@ -708,6 +730,133 @@ fn run_systemctl(identity: &ServiceIdentity, verb: &str) -> Result<(), ServiceEr
     run_command(command, &format!("systemctl --user {verb}"))
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn parse_openrc_state(text: &str) -> Option<bool> {
+    for line in text.lines() {
+        let Some((_, rest)) = line.split_once("status:") else {
+            continue;
+        };
+        return match rest.split_whitespace().next()? {
+            "started" | "starting" => Some(true),
+            "stopped" | "crashed" | "inactive" | "scheduled" | "stopping" => Some(false),
+            _ => None,
+        };
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn rc_service_path() -> Result<PathBuf, ServiceError> {
+    for path in [
+        "/sbin/rc-service",
+        "/usr/sbin/rc-service",
+        "/bin/rc-service",
+        "/usr/bin/rc-service",
+    ] {
+        if Path::new(path).is_file() {
+            return Ok(PathBuf::from(path));
+        }
+    }
+    Err(ServiceError::Command(
+        "rc-service was not found in /sbin or /usr/sbin".into(),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn probe_openrc(identity: &ServiceIdentity) -> Result<ProbeState, ServiceError> {
+    let rc_service = rc_service_path()?;
+    let mut command = Command::new(rc_service);
+    command.arg(&identity.unit).arg("status");
+    let output = run_output_with_timeout(&mut command, SERVICE_PROBE_TIMEOUT)
+        .map_err(|err| ServiceError::Probe(format!("run rc-service status failed: {err}")))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stdout.contains("does not exist") || stderr.contains("does not exist") {
+        return Ok(ProbeState::Missing);
+    }
+    let combined = format!("{}\n{}", stdout.trim(), stderr.trim());
+    match parse_openrc_state(&combined) {
+        Some(true) => Ok(ProbeState::Running { pid: None }),
+        Some(false) => Ok(ProbeState::Stopped { loaded: true }),
+        None => Err(ServiceError::Probe(format!(
+            "rc-service status {} reported an unknown state: {}",
+            identity.unit,
+            combined.trim()
+        ))),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_openrc(_identity: &ServiceIdentity) -> Result<ProbeState, ServiceError> {
+    Err(ServiceError::Unsupported(
+        "OpenRC is only available on Linux".into(),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn control_openrc(
+    identity: &ServiceIdentity,
+    action: ServiceAction,
+    probe: ProbeState,
+) -> Result<ServiceReport, ServiceError> {
+    match action {
+        ServiceAction::Start => match probe {
+            ProbeState::Running { .. } => Ok(ServiceReport::AlreadyRunning),
+            ProbeState::Stopped { .. } => {
+                // `rc-service start` treats a crashed unit as already started;
+                // restart clears the stale state and starts it again.
+                run_rc_service(identity, "restart")?;
+                Ok(ServiceReport::Started)
+            }
+            ProbeState::Missing => Err(ServiceError::Missing(format!(
+                "OpenRC service {} is not installed; add its init script and run rc-update add",
+                identity.unit
+            ))),
+        },
+        ServiceAction::Stop => match probe {
+            ProbeState::Running { .. } => {
+                run_rc_service(identity, "stop")?;
+                Ok(ServiceReport::Stopped)
+            }
+            ProbeState::Stopped { .. } | ProbeState::Missing => Ok(ServiceReport::NotRunning),
+        },
+        ServiceAction::Restart => match probe {
+            ProbeState::Running { .. } => {
+                run_rc_service(identity, "restart")?;
+                Ok(ServiceReport::Restarted)
+            }
+            ProbeState::Stopped { .. } => {
+                run_rc_service(identity, "restart")?;
+                Ok(ServiceReport::Started)
+            }
+            ProbeState::Missing => Err(ServiceError::Missing(format!(
+                "OpenRC service {} is not installed; add its init script and run rc-update add",
+                identity.unit
+            ))),
+        },
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn control_openrc(
+    identity: &ServiceIdentity,
+    action: ServiceAction,
+    _probe: ProbeState,
+) -> Result<ServiceReport, ServiceError> {
+    Err(ServiceError::Unsupported(format!(
+        "OpenRC is only available on Linux; run `{}`",
+        identity.command_hint(action)
+    )))
+}
+
+#[cfg(target_os = "linux")]
+fn run_rc_service(identity: &ServiceIdentity, verb: &str) -> Result<(), ServiceError> {
+    let rc_service = rc_service_path()?;
+    let mut command = Command::new(rc_service);
+    command.arg(&identity.unit).arg(verb);
+    run_command(command, &format!("rc-service {verb}"))
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn run_output_with_timeout(command: &mut Command, timeout: Duration) -> Result<Output, String> {
     let mut child = command
@@ -835,11 +984,17 @@ mod tests {
             ("launchd-system", ServiceManager::LaunchdSystem),
             ("systemd-user", ServiceManager::SystemdUser),
             ("systemd-system", ServiceManager::SystemdSystem),
+            ("openrc-system", ServiceManager::OpenRcSystem),
         ] {
             assert_eq!(ServiceManager::parse(value), Some(manager));
             assert_eq!(manager.as_str(), value);
+            assert_eq!(
+                serde_json::to_string(&manager).unwrap(),
+                format!("\"{value}\"")
+            );
         }
         assert_eq!(ServiceManager::parse("launchd"), None);
+        assert_eq!(ServiceManager::parse("openrc"), None);
     }
 
     #[test]
@@ -990,6 +1145,7 @@ mod tests {
     #[test]
     fn expected_pid_must_match() {
         assert!(verify_expected_pid(
+            ServiceManager::SystemdUser,
             ProbeState::Running { pid: Some(42) },
             ServiceAction::Stop,
             Some(42)
@@ -997,6 +1153,7 @@ mod tests {
         .is_ok());
         assert!(matches!(
             verify_expected_pid(
+                ServiceManager::SystemdUser,
                 ProbeState::Running { pid: Some(41) },
                 ServiceAction::Stop,
                 Some(42)
@@ -1005,11 +1162,78 @@ mod tests {
         ));
         assert!(matches!(
             verify_expected_pid(
+                ServiceManager::SystemdUser,
+                ProbeState::Running { pid: None },
+                ServiceAction::Stop,
+                Some(42)
+            ),
+            Err(ServiceError::PidMismatch { .. })
+        ));
+        assert!(verify_expected_pid(
+            ServiceManager::OpenRcSystem,
+            ProbeState::Running { pid: None },
+            ServiceAction::Stop,
+            Some(42)
+        )
+        .is_ok());
+        assert!(matches!(
+            verify_expected_pid(
+                ServiceManager::SystemdUser,
                 ProbeState::Stopped { loaded: true },
                 ServiceAction::Restart,
                 Some(42)
             ),
             Err(ServiceError::Probe(_))
+        ));
+    }
+
+    #[test]
+    fn openrc_state_parsing() {
+        assert_eq!(parse_openrc_state(" * status: started\n"), Some(true));
+        assert_eq!(parse_openrc_state(" * status: starting\n"), Some(true));
+        assert_eq!(parse_openrc_state(" * status: stopped\n"), Some(false));
+        assert_eq!(parse_openrc_state(" * status: crashed\n"), Some(false));
+        assert_eq!(parse_openrc_state(" * status: inactive\n"), Some(false));
+        assert_eq!(parse_openrc_state(" * status: scheduled\n"), Some(false));
+        assert_eq!(parse_openrc_state("no state here\n"), None);
+        assert_eq!(parse_openrc_state(""), None);
+    }
+
+    #[test]
+    fn openrc_hints_use_rc_service() {
+        let mut identity = identity(ServiceManager::OpenRcSystem);
+        identity.unit = "dfrelay".into();
+        assert_eq!(
+            identity.command_hint(ServiceAction::Start),
+            "sudo rc-service dfrelay start"
+        );
+        assert_eq!(
+            identity.command_hint(ServiceAction::Stop),
+            "sudo rc-service dfrelay stop"
+        );
+        assert_eq!(
+            identity.command_hint(ServiceAction::Restart),
+            "sudo rc-service dfrelay restart"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn openrc_is_controllable_but_requires_matching_uid() {
+        let mut svc = identity(ServiceManager::OpenRcSystem);
+        svc.unit = "dfrelay".into();
+        assert!(ensure_supported(&svc, ServiceAction::Start).is_ok());
+        svc.uid = current_uid().wrapping_add(1);
+        assert!(matches!(
+            ensure_supported(&svc, ServiceAction::Start),
+            Err(ServiceError::Unsupported(_))
+        ));
+
+        let mut system = identity(ServiceManager::SystemdSystem);
+        system.uid = current_uid();
+        assert!(matches!(
+            ensure_supported(&system, ServiceAction::Start),
+            Err(ServiceError::Unsupported(_))
         ));
     }
 }

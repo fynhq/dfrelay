@@ -27,8 +27,8 @@ English | [中文](#dfrelay-zh)
   with level and app/sing-box source filters, and a sing-box management popup.
 - UI in Chinese, English, Persian, Russian, Arabic, and Spanish; switch with the
   `L` language picker.
-- Headless daemon for systemd/launchd, with foreground `dfr serve`; the TUI is a
-  client and never owns the daemon lifecycle.
+- Headless daemon for systemd/launchd/OpenRC, with foreground `dfr serve`; the
+  TUI is a client and never owns the daemon lifecycle.
 - Low memory footprint: typically about 31 MB resident excluding the TUI
   (`dfr` 3–4 MB, sing-box 26–28 MB); actual usage varies by platform and node
   count.
@@ -113,8 +113,10 @@ templates set `DFRELAY_SERVICE=1` and the service identity; keep the same
 `dfr stop`, and `dfr restart` invoke the supervisor while the daemon is
 stopped; `dfr start` on a running daemon only asks it to start the proxy.
 Without the identity they refuse and print the supervisor command. System-level
-services require root and are not controlled automatically; DFRelay never runs
-`sudo`. A recorded service marker never falls back to ad-hoc: after removing
+systemd/launchd services require root and are not controlled automatically;
+OpenRC services (there is no user instance) are controlled when `dfr` runs as
+the service user, usually root via `sudo dfr ...`. DFRelay never runs `sudo`
+itself. A recorded service marker never falls back to ad-hoc: after removing
 a service, delete `<data-dir>/service.json` or run `dfr service forget` (daemon
 stopped) before using `dfr start` ad hoc.
 
@@ -220,6 +222,39 @@ and the target path is required to bootstrap the job again after a stop. A
 system-wide LaunchDaemon in `/Library/LaunchDaemons` is not controlled by
 `dfr`.
 
+### Linux OpenRC (Alpine system service)
+
+Init script: `/etc/init.d/dfrelay`
+
+```sh
+#!/sbin/openrc-run
+description="DFRelay proxy manager"
+
+command="/usr/local/bin/dfr"
+command_args="serve"
+command_background=true
+pidfile="/run/${RC_SVCNAME}.pid"
+
+export DFRELAY_SERVICE=1
+export DFRELAY_SERVICE_MANAGER=openrc-system
+export DFRELAY_SERVICE_UNIT=dfrelay
+```
+
+```bash
+rc-service dfrelay start
+rc-update add dfrelay default
+rc-service dfrelay restart
+rc-service dfrelay stop
+```
+
+Adjust `command` if `dfr` is installed outside `/usr/local/bin`; keep
+`DFRELAY_SERVICE_UNIT` equal to the init script name. OpenRC has no user
+instance, so the service runs as root unless the script sets `command_user`.
+`dfr start/stop/restart` call `rc-service` directly only when run as the same
+user as the daemon (usually `sudo dfr ...`); otherwise they print the
+`rc-service` command. OpenRC does not expose the service main PID, so `dfr`
+cannot cross-check it before stopping or restarting the service.
+
 ## Security
 
 - The proxy binds loopback by default. LAN access is opt-in and binds IPv4
@@ -273,7 +308,7 @@ DFRelay 是一个面向 Linux、macOS 与 Android Termux（arm64）的终端 TUI
 - TUI 展示网速、连接数、当前节点、本机/代理 IP，支持按级别与 app/sing-box
   来源过滤日志，并提供 sing-box 管理弹窗。
 - 界面支持中文、英文、波斯语、俄语、阿拉伯语、西班牙语，按 `L` 打开语言选择弹窗切换。
-- 无界面 daemon 可由 systemd/launchd 托管；TUI 只是客户端，不负责 daemon 生命周期。
+- 无界面 daemon 可由 systemd/launchd/OpenRC 托管；TUI 只是客户端，不负责 daemon 生命周期。
 - 内存占用低：常驻通常约 31 MB（不含 TUI，`dfr` 3–4 MB、sing-box 26–28 MB）；实际随平台与节点数变化。
 - sing-box 更新仍由信息弹窗手动触发；DFRelay 自身不提供应用内更新检查，
   升级时重新执行 `install.sh` 覆盖安装。
@@ -346,8 +381,10 @@ $XDG_DATA_HOME/dfrelay/                # 兜底：~/.local/share/dfrelay/
 `dfr serve` 会自动启动代理。下面二选一，不要同时启用。模板会设置
 `DFRELAY_SERVICE=1` 与服务身份；服务与 CLI 应使用相同的 `--data` 目录。配置身份
 后，daemon 停止时 `dfr start/stop/restart` 会调用服务管理器；daemon 运行中
-`dfr start` 只请求启动代理。身份缺失时拒绝并打印手动命令。系统级服务需要 root，
-DFRelay 不会自动控制，也不会自动执行 `sudo`。marker 存在时不会回退 ad-hoc：
+`dfr start` 只请求启动代理。身份缺失时拒绝并打印手动命令。系统级
+systemd/launchd 服务需要 root，DFRelay 不会自动控制；OpenRC 没有用户实例，
+`dfr` 以服务同一用户运行（通常是 `sudo dfr ...` 的 root）时自动控制。
+DFRelay 本身不会执行 `sudo`。marker 存在时不会回退 ad-hoc：
 移除服务后，请先删除 `<data-dir>/service.json`，或在 daemon 停止后执行
 `dfr service forget`，再使用 `dfr start`。
 
@@ -449,6 +486,37 @@ launchctl bootout gui/$(id -u)/io.github.fynhq.dfrelay
 `dfr stop` 使用 `launchctl bootout`，plist 仍在，下次登录会重新加载；target 路径用于
 停止后再次 bootstrap。系统级 LaunchDaemon（`/Library/LaunchDaemons`）不受
 DFRelay 自动控制。
+
+### Linux OpenRC（Alpine 系统服务）
+
+Init 脚本：`/etc/init.d/dfrelay`
+
+```sh
+#!/sbin/openrc-run
+description="DFRelay proxy manager"
+
+command="/usr/local/bin/dfr"
+command_args="serve"
+command_background=true
+pidfile="/run/${RC_SVCNAME}.pid"
+
+export DFRELAY_SERVICE=1
+export DFRELAY_SERVICE_MANAGER=openrc-system
+export DFRELAY_SERVICE_UNIT=dfrelay
+```
+
+```bash
+rc-service dfrelay start
+rc-update add dfrelay default
+rc-service dfrelay restart
+rc-service dfrelay stop
+```
+
+若 `dfr` 不在 `/usr/local/bin`，请调整 `command`；`DFRELAY_SERVICE_UNIT` 必须与
+init 脚本名一致。OpenRC 没有用户实例，服务默认以 root 运行；脚本可用 `command_user`
+指定其他用户。只有 `dfr` 与服务以同一用户运行时（通常是 `sudo dfr ...`）才会直接
+调用 `rc-service`，否则打印手动命令。OpenRC 不提供主进程 PID，`dfr` 在停止/重启前
+无法交叉校验 PID。
 
 ## 安全
 
