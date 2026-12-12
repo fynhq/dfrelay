@@ -20,10 +20,9 @@ exists. Otherwise the latest GitHub release for this platform is downloaded
 and verified against the release SHA256SUMS file.
 
 dfr is installed to /usr/local/bin when that directory can be created and
-written; otherwise ~/.local/bin is used. On Termux, the Android arm64 build is
-installed to $PREFIX/bin. Missing directories are created. Re-running the
-installer replaces the existing dfr executable (upgrade). The installer never
-calls sudo.
+written; otherwise ~/.local/bin is used. Missing directories are created.
+Re-running the installer replaces the existing dfr executable (upgrade). The
+installer never calls sudo.
 EOF
 }
 
@@ -50,17 +49,6 @@ trap cleanup 0
 trap 'exit 1' HUP INT TERM
 
 [ -n "${HOME:-}" ] || die "HOME is not set"
-
-is_termux=0
-if [ -n "${TERMUX_VERSION:-}" ]; then
-  is_termux=1
-fi
-case "${PREFIX:-}" in
-  *com.termux*) is_termux=1 ;;
-esac
-if [ "$is_termux" -eq 1 ]; then
-  SYSTEM_DIR="${PREFIX:-$HOME/.local}/bin"
-fi
 
 BIN_PATH=""
 VERSION=""
@@ -212,29 +200,21 @@ resolve_latest_version() {
 detect_platform() {
   detected_os=$(uname -s)
   detected_arch=$(uname -m)
-  if [ "$is_termux" -eq 1 ]; then
-    os=android
-  else
-    case "$detected_os" in
-      Linux) os=linux ;;
-      Darwin) os=macos ;;
-      *) die "unsupported operating system: $detected_os" ;;
-    esac
-  fi
+  case "$detected_os" in
+    Linux) os=linux ;;
+    Darwin) os=macos ;;
+    *) die "unsupported operating system: $detected_os" ;;
+  esac
   case "$detected_arch" in
     x86_64|amd64) arch=x64 ;;
     aarch64|arm64) arch=arm64 ;;
     *) die "unsupported architecture: $detected_arch" ;;
   esac
-  if [ "$os" = android ] && [ "$arch" != arm64 ]; then
-    die "Termux on $detected_arch is not supported; only arm64 is published"
-  fi
 }
 
 build_asset_name() {
   case "$os" in
     linux) ASSET="dfrelay_linux_${arch}_v${VERSION}_musl.tar.gz" ;;
-    android) ASSET="dfrelay_android_${arch}_v${VERSION}.tar.gz" ;;
     *) ASSET="dfrelay_macos_${arch}_v${VERSION}.tar.gz" ;;
   esac
 }

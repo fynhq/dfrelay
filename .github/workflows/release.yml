@@ -135,8 +135,6 @@ jobs:
             target: x86_64-unknown-linux-musl
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
-          - os: ubuntu-24.04
-            target: aarch64-linux-android
           - os: macos-15-intel
             target: x86_64-apple-darwin
           - os: macos-15
@@ -164,10 +162,6 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
-      - name: Configure Android NDK
-        if: matrix.target == 'aarch64-linux-android'
-        uses: ./.github/actions/android-ndk-setup
-
       - name: Build release binary
         shell: bash
         env:
@@ -184,12 +178,6 @@ jobs:
           esac
           cargo build --locked --release --target "$TARGET"
 
-      - name: Verify ELF target
-        if: matrix.target == 'aarch64-linux-android'
-        uses: ./.github/actions/android-ndk-setup
-        with:
-          binary: target/${{ matrix.target }}/release/dfr
-
       - name: Package archive
         shell: bash
         env:
@@ -203,9 +191,6 @@ jobs:
               ;;
             aarch64-unknown-linux-musl)
               asset="dfrelay_linux_arm64_v${VERSION}_musl.tar.gz"
-              ;;
-            aarch64-linux-android)
-              asset="dfrelay_android_arm64_v${VERSION}.tar.gz"
               ;;
             x86_64-apple-darwin)
               asset="dfrelay_macos_x64_v${VERSION}.tar.gz"
@@ -226,11 +211,7 @@ jobs:
             install -m 0644 "$file" "$stage/$file"
           done
 
-          # Android ELF layout is verified by the NDK setup action right after
-          # the build; the staged copy cannot be executed on this runner.
-          if [ "$TARGET" != aarch64-linux-android ]; then
-            "$stage/dfr" --version | grep -F "$VERSION"
-          fi
+          "$stage/dfr" --version | grep -F "$VERSION"
           mkdir -p dist
           tar -czf "dist/$asset" -C "$stage" dfr install.sh README.md LICENSE THIRD_PARTY_NOTICES.md
 
@@ -277,7 +258,6 @@ jobs:
           for name in \
             "dfrelay_linux_x64_v${VERSION}_musl.tar.gz" \
             "dfrelay_linux_arm64_v${VERSION}_musl.tar.gz" \
-            "dfrelay_android_arm64_v${VERSION}.tar.gz" \
             "dfrelay_macos_x64_v${VERSION}.tar.gz" \
             "dfrelay_macos_arm64_v${VERSION}.tar.gz"
           do
@@ -287,8 +267,8 @@ jobs:
             fi
           done
           count="$(find dist -maxdepth 1 -name 'dfrelay_*.tar.gz' | wc -l | tr -d '[:space:]')"
-          if [ "$count" -ne 5 ]; then
-            echo "::error::expected exactly five release archives, found $count"
+          if [ "$count" -ne 4 ]; then
+            echo "::error::expected exactly four release archives, found $count"
             exit 1
           fi
           (cd dist && LC_ALL=C sha256sum dfrelay_*.tar.gz | LC_ALL=C sort -k2 > SHA256SUMS)

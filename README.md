@@ -2,10 +2,9 @@
 
 # DFRelay
 
-DFRelay is a terminal UI proxy manager for Linux, macOS, and Android Termux
-(arm64). It runs the official [sing-box](https://github.com/SagerNet/sing-box)
-as an external process and exposes an HTTP/SOCKS mixed proxy on loopback by
-default.
+DFRelay is a terminal UI proxy manager for Linux and macOS. It runs the
+official [sing-box](https://github.com/SagerNet/sing-box) as an external
+process and exposes an HTTP/SOCKS mixed proxy on loopback by default.
 
 **DFRelay is not a VPN and provides no TUN, system proxy, GUI/web UI, or remote
 control.**
@@ -45,12 +44,6 @@ The installer downloads the latest release, verifies it against `SHA256SUMS`,
 and installs or upgrades `dfr` in place. It never invokes `sudo`: if the target
 directory is not writable, rerun it with `sudo`.
 
-On Android Termux (arm64), install the required tools first:
-
-```bash
-pkg install curl tar coreutils
-```
-
 `dfr` is a short name and may collide with another tool; use `dfr --version` or
 the full path when in doubt.
 
@@ -84,7 +77,7 @@ arrows move/scroll.
 
 ## Configuration and logs
 
-Linux, macOS, and Termux use XDG paths:
+Linux and macOS use XDG paths:
 
 ```text
 $XDG_CONFIG_HOME/dfrelay/config.toml   # fallback: ~/.config/dfrelay/config.toml
@@ -287,7 +280,7 @@ Released under the MIT license. See [LICENSE](LICENSE).
 
 # DFRelay
 
-DFRelay 是一个面向 Linux、macOS 与 Android Termux（arm64）的终端 TUI
+DFRelay 是一个面向 Linux 与 macOS 的终端 TUI
 代理管理器。它以外部进程方式运行官方
 [sing-box](https://github.com/SagerNet/sing-box)，默认在本机回环地址提供 HTTP/SOCKS
 二合一代理。
@@ -322,12 +315,6 @@ curl -fsSL https://raw.githubusercontent.com/fynhq/dfrelay/main/install.sh | sh
 脚本下载最新发布包，用 `SHA256SUMS` 校验后原位安装或升级 `dfr`。脚本不会调用
 `sudo`：目标目录不可写时，请用 `sudo` 重新执行。
 
-Android Termux（arm64）先安装依赖：
-
-```bash
-pkg install curl tar coreutils
-```
-
 `dfr` 是短命令名，可能与其他工具冲突；用 `dfr --version` 或完整路径确认。
 
 ## 使用
@@ -358,7 +345,7 @@ dfr service forget  # 移除服务后清理 service marker
 
 ## 配置与日志
 
-Linux、macOS 与 Termux 遵循 XDG：
+Linux 与 macOS 遵循 XDG：
 
 ```text
 $XDG_CONFIG_HOME/dfrelay/config.toml   # 兜底：~/.config/dfrelay/config.toml

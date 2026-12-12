@@ -1158,13 +1158,11 @@ pub fn asset_name(version: &str, os: &str, arch: &str) -> Option<String> {
         ("linux", "aarch64" | "arm64") => "arm64",
         ("macos", "x86_64") => "amd64",
         ("macos", "aarch64" | "arm64") => "arm64",
-        ("android", "aarch64" | "arm64") => "arm64",
         _ => return None,
     };
     match os {
         "linux" => Some(format!("sing-box-{version}-linux-{arch}-musl.tar.gz")),
         "macos" => Some(format!("sing-box-{version}-darwin-{arch}.tar.gz")),
-        "android" => Some(format!("sing-box-{version}-android-{arch}.tar.gz")),
         _ => None,
     }
 }
@@ -1444,15 +1442,7 @@ mod tests {
             asset_name("1.14.4", "macos", "aarch64").unwrap(),
             "sing-box-1.14.4-darwin-arm64.tar.gz"
         );
-        assert_eq!(
-            asset_name("1.14.4", "android", "aarch64").unwrap(),
-            "sing-box-1.14.4-android-arm64.tar.gz"
-        );
-        assert_eq!(
-            asset_name("1.14.4", "android", "arm64").unwrap(),
-            "sing-box-1.14.4-android-arm64.tar.gz"
-        );
-        assert!(asset_name("1.14.4", "android", "x86_64").is_none());
+        assert!(asset_name("1.14.4", "android", "aarch64").is_none());
         assert!(asset_name("1.14.4", "windows", "x86_64").is_none());
         assert!(asset_name("1.14.4", "linux", "armv7").is_none());
     }

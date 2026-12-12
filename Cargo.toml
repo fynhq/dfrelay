@@ -21,7 +21,8 @@ if-addrs = "0.16"
 jiff = "1"
 libc = "0.2"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
-# reqwest 0.13 switches to rustls-platform-verifier, which fails in Termux/Android.
+# reqwest 0.13 switches to rustls-platform-verifier, which does not suit
+# static musl builds; keep 0.12 with rustls-tls.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }

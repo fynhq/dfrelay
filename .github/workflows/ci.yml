@@ -133,32 +133,3 @@ jobs:
           if [ "$REF_TYPE" = "tag" ]; then
             python3 .github/scripts/check_public_surface.py --tag "$REF_NAME"
           fi
-
-  android:
-    name: Android arm64 build check
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          targets: aarch64-linux-android
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: android-arm64
-
-      - name: Configure Android NDK
-        uses: ./.github/actions/android-ndk-setup
-
-      - name: Build Android release binary
-        run: cargo build --locked --release --target aarch64-linux-android
-
-      - name: Verify ELF target
-        uses: ./.github/actions/android-ndk-setup
-        with:
-          binary: target/aarch64-linux-android/release/dfr
