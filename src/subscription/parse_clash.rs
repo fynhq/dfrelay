@@ -887,14 +887,14 @@ proxies:
     tls: true
     servername: example.com
     reality-opts:
-      public-key: jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0
+      public-key: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY
       short-id: "1234"
 "#;
         let (nodes, unsupported) = parse_clash(yaml, "test").unwrap();
         assert_eq!(nodes.len(), 1);
         assert_eq!(
             nodes[0].outbound.value()["tls"]["reality"]["public_key"],
-            "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0"
+            "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY"
         );
         assert_eq!(unsupported.len(), 1);
         assert!(
@@ -915,7 +915,7 @@ proxies:
     uuid: 11111111-1111-1111-1111-111111111111
     tls: true
     reality-opts:
-      public-key: jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0
+      public-key: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY
   - name: legacy fp
     type: vless
     server: example.com
@@ -924,7 +924,7 @@ proxies:
     tls: true
     client-fingerprint: chrome_pq
     reality-opts:
-      public-key: jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0
+      public-key: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY
 "#;
         let (nodes, unsupported) = parse_clash(yaml, "test").unwrap();
         assert_eq!(unsupported.len(), 0);

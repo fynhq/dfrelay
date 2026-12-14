@@ -905,12 +905,12 @@ mod tests {
 
     #[test]
     fn parses_vless_reality() {
-        let uri = "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=tcp&security=reality&sni=example.com&pbk=jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0&sid=1234&fp=chrome#vless";
+        let uri = "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=tcp&security=reality&sni=example.com&pbk=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY&sid=1234&fp=chrome#vless";
         let node = parse_uri(uri, "test").unwrap();
         assert_eq!(node.protocol, "vless");
         assert_eq!(
             node.outbound.value()["tls"]["reality"]["public_key"],
-            "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0"
+            "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY"
         );
         assert_eq!(
             node.outbound.value()["tls"]["utls"]["fingerprint"],
@@ -920,7 +920,7 @@ mod tests {
 
     #[test]
     fn reality_requires_usable_fingerprint() {
-        let base = "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=reality&pbk=jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0";
+        let base = "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=reality&pbk=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY";
         let missing = parse_uri(base, "test").unwrap();
         assert_eq!(
             missing.outbound.value()["tls"]["utls"]["fingerprint"],
@@ -944,7 +944,7 @@ mod tests {
         assert!(parse_uri(&format!("{base}&pbk=abc"), "test")
             .unwrap_err()
             .contains("public key"));
-        let valid = format!("{base}&pbk=jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0");
+        let valid = format!("{base}&pbk=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY");
         assert!(parse_uri(&format!("{valid}&sid=zz"), "test")
             .unwrap_err()
             .contains("short id"));
