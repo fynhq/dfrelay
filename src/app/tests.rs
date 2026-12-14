@@ -1012,7 +1012,7 @@ async fn lan_auth_is_one_setting_and_persists_both_fields() {
     assert_eq!(app.config.lan_password, "s3cret");
     assert_eq!(app.config.lan_auth(), Some(("alice", "s3cret")));
 
-    let (loaded, warnings) = Config::load_or_default(&app.paths.config_file);
+    let (loaded, warnings) = Config::load_or_default(&app.paths.config_file, Lang::Zh);
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(loaded.lan_auth(), Some(("alice", "s3cret")));
 
@@ -1051,7 +1051,7 @@ async fn singbox_log_level_is_read_only_on_setup() {
     let before = app.config.singbox_log_level;
     app.handle_key(key(KeyCode::Char('v')));
     assert_eq!(app.config.singbox_log_level, before);
-    let (loaded, _) = Config::load_or_default(&app.paths.config_file);
+    let (loaded, _) = Config::load_or_default(&app.paths.config_file, Lang::Zh);
     assert_eq!(loaded.singbox_log_level, before);
 }
 

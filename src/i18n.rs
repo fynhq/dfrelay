@@ -54,6 +54,44 @@ impl Lang {
             _ => format!("{running} ({uptime})"),
         }
     }
+
+    pub fn from_locale(locale: &str) -> Option<Self> {
+        let primary = locale
+            .trim()
+            .split(['.', '@'])
+            .next()
+            .unwrap_or_default()
+            .split(['_', '-'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match primary.as_str() {
+            "zh" => Some(Self::Zh),
+            "en" => Some(Self::En),
+            "fa" => Some(Self::Fa),
+            "ru" => Some(Self::Ru),
+            "ar" => Some(Self::Ar),
+            "es" => Some(Self::Es),
+            _ => None,
+        }
+    }
+
+    fn from_locale_vars(vars: [Option<String>; 3]) -> Self {
+        vars.into_iter()
+            .flatten()
+            .find(|value| !value.trim().is_empty())
+            .and_then(|value| Self::from_locale(&value))
+            .unwrap_or(Self::En)
+    }
+
+    /// First non-empty of `LC_ALL`, `LC_MESSAGES`, `LANG`; unsupported or absent locales fall back to English.
+    pub fn from_env() -> Self {
+        Self::from_locale_vars([
+            std::env::var("LC_ALL").ok(),
+            std::env::var("LC_MESSAGES").ok(),
+            std::env::var("LANG").ok(),
+        ])
+    }
 }
 
 pub struct HelpSection {
@@ -810,6 +848,45 @@ mod tests {
     fn default_is_chinese() {
         assert_eq!(Lang::default(), Lang::Zh);
         assert_eq!(Lang::default().text().dashboard_title, "总览");
+    }
+
+    #[test]
+    fn locale_names_map_to_supported_languages() {
+        assert_eq!(Lang::from_locale("zh_CN.UTF-8"), Some(Lang::Zh));
+        assert_eq!(Lang::from_locale("zh-TW"), Some(Lang::Zh));
+        assert_eq!(Lang::from_locale("en_US.UTF-8"), Some(Lang::En));
+        assert_eq!(Lang::from_locale("fa_IR"), Some(Lang::Fa));
+        assert_eq!(Lang::from_locale("ru_RU.UTF-8@euro"), Some(Lang::Ru));
+        assert_eq!(Lang::from_locale("ar_EG.utf8"), Some(Lang::Ar));
+        assert_eq!(Lang::from_locale("es_ES"), Some(Lang::Es));
+        assert_eq!(Lang::from_locale("de_DE.UTF-8"), None);
+        assert_eq!(Lang::from_locale("C"), None);
+        assert_eq!(Lang::from_locale(""), None);
+    }
+
+    #[test]
+    fn locale_detection_prefers_lc_all_and_falls_back_to_english() {
+        assert_eq!(Lang::from_locale_vars([None, None, None]), Lang::En);
+        assert_eq!(
+            Lang::from_locale_vars([None, None, Some("de_DE.UTF-8".into())]),
+            Lang::En
+        );
+        assert_eq!(
+            Lang::from_locale_vars([Some(String::new()), None, Some("zh_CN.UTF-8".into())]),
+            Lang::Zh
+        );
+        assert_eq!(
+            Lang::from_locale_vars([None, Some("fa_IR.UTF-8".into()), Some("en_US.UTF-8".into())]),
+            Lang::Fa
+        );
+        assert_eq!(
+            Lang::from_locale_vars([
+                Some("de_DE.UTF-8".into()),
+                Some("ru_RU.UTF-8".into()),
+                Some("zh_CN.UTF-8".into()),
+            ]),
+            Lang::En
+        );
     }
 
     #[test]

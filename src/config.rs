@@ -79,10 +79,13 @@ pub struct SubscriptionConfig {
 }
 
 impl Config {
-    pub fn load_or_default(path: &Path) -> (Self, Vec<String>) {
+    pub fn load_or_default(path: &Path, created_language: Lang) -> (Self, Vec<String>) {
         let mut warnings = Vec::new();
         if !path.exists() {
-            let config = Self::default();
+            let config = Self {
+                language: created_language,
+                ..Self::default()
+            };
             if let Err(err) = config.save(path) {
                 warnings.push(format!("write default config failed: {err}"));
             }
@@ -532,6 +535,17 @@ mod tests {
     }
 
     #[test]
+    fn new_config_uses_the_requested_creation_language() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let (config, warnings) = Config::load_or_default(&path, Lang::Fa);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(config.language, Lang::Fa);
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("language = \"fa\""), "{saved}");
+    }
+
+    #[test]
     fn legacy_singbox_path_is_ignored() {
         let config: Config = toml::from_str("singbox_path = \"/opt/sing-box\"\n").unwrap();
         assert_eq!(config.port, DEFAULT_PORT);
@@ -551,7 +565,7 @@ mod tests {
         config.lan_username = "alice".into();
         config.lan_password = "s3cret".into();
         config.save(&path).unwrap();
-        let (loaded, warnings) = Config::load_or_default(&path);
+        let (loaded, warnings) = Config::load_or_default(&path, Lang::Zh);
         assert!(warnings.is_empty());
         assert_eq!(loaded.port, 12345);
         assert_eq!(loaded.language, Lang::En);
@@ -677,7 +691,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("config.toml");
         fs::write(&path, "this is not toml [[[").unwrap();
-        let (config, warnings) = Config::load_or_default(&path);
+        let (config, warnings) = Config::load_or_default(&path, Lang::Zh);
         assert_eq!(config.port, DEFAULT_PORT);
         assert!(!path.exists());
         let backup = fs::read_dir(dir.path())
@@ -702,7 +716,7 @@ mod tests {
         )
         .unwrap();
 
-        let (config, warnings) = Config::load_or_default(&path);
+        let (config, warnings) = Config::load_or_default(&path, Lang::Zh);
         assert_eq!(config.port, DEFAULT_PORT);
         let joined = warnings.join("\n");
         assert!(!joined.contains("FAKE-SECRET"), "{joined}");
@@ -722,7 +736,7 @@ mod tests {
         )
         .unwrap();
 
-        let (_, warnings) = Config::load_or_default(&path);
+        let (_, warnings) = Config::load_or_default(&path, Lang::Zh);
         let joined = warnings.join("\n");
         assert!(!joined.contains("FAKE-SECRET"), "{joined}");
         assert!(!joined.contains("this is not toml"), "{joined}");
@@ -750,7 +764,7 @@ mod tests {
             },
         ];
         config.save(&path).unwrap();
-        let (loaded, warnings) = Config::load_or_default(&path);
+        let (loaded, warnings) = Config::load_or_default(&path, Lang::Zh);
         assert_eq!(loaded.subscriptions.len(), 1);
         assert_eq!(loaded.subscriptions[0].name, "one");
         assert!(warnings
@@ -778,7 +792,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("config.toml");
         fs::write(&path, "port = 12000\n").unwrap();
-        let (config, warnings) = Config::load_or_default(&path);
+        let (config, warnings) = Config::load_or_default(&path, Lang::Zh);
         assert!(warnings.is_empty());
         assert_eq!(config.dns_servers, vec!["1.1.1.1", "8.8.8.8"]);
     }
@@ -791,7 +805,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         fs::write(&path, "port = 12000\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        let (_config, warnings) = Config::load_or_default(&path);
+        let (_config, warnings) = Config::load_or_default(&path, Lang::Zh);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -800,7 +814,7 @@ mod tests {
 
         fs::write(&path, "not toml [[[").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        let _ = Config::load_or_default(&path);
+        let _ = Config::load_or_default(&path, Lang::Zh);
         let backup = fs::read_dir(dir.path())
             .unwrap()
             .filter_map(Result::ok)
@@ -823,7 +837,7 @@ mod tests {
         fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
         let link = dir.path().join("config.toml");
         symlink(&target, &link).unwrap();
-        let (_, warnings) = Config::load_or_default(&link);
+        let (_, warnings) = Config::load_or_default(&link, Lang::Zh);
         assert!(warnings.iter().any(|warning| warning.contains("symlink")));
         assert_eq!(
             fs::metadata(&target).unwrap().permissions().mode() & 0o777,

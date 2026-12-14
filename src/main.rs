@@ -116,7 +116,12 @@ fn main() -> anyhow::Result<()> {
         let runtime = current_thread_runtime()?;
         return runtime.block_on(service_command(&paths, *action));
     }
-    let (config, warnings) = Config::load_or_default(&paths.config_file);
+    // Service launchers may strip the locale environment; `serve` keeps the English fallback.
+    let created_language = match &cli.command {
+        Some(Command::Serve) => Lang::En,
+        _ => Lang::from_env(),
+    };
+    let (config, warnings) = Config::load_or_default(&paths.config_file, created_language);
     let logger = Logger::new(
         &paths.logs_dir,
         config.app_log_level,
