@@ -46,7 +46,7 @@ pub struct ReleaseAsset {
     pub digest: Option<String>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct InboxCandidate {
     pub path: PathBuf,
     pub label: String,

@@ -122,7 +122,7 @@ impl LogTimestamp {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LogLine {
     pub timestamp: String,
     pub level: LogLevel,

@@ -154,6 +154,103 @@ impl App {
             let _ = tx.send(AppEvent::InstallDone(result)).await;
         });
     }
+
+    pub(super) fn handle_download_done(&mut self, result: Result<BinaryMetadata, String>) {
+        self.binary_state.setup.downloading = false;
+        match result {
+            Ok(metadata) => {
+                self.binary_state.latest_binary_version = Some(metadata.version.clone());
+                self.binary_state.last_update_check = Some(Instant::now());
+                self.apply_binary_metadata(&metadata);
+                self.notify(format!(
+                    "{} {}",
+                    self.text().msg_binary_installed,
+                    metadata.version
+                ));
+                self.close_overlay();
+                self.switch_page(Page::Dashboard);
+                self.auto_restart_after_change();
+            }
+            Err(err) => {
+                self.binary_state.setup.message =
+                    Some(format!("{}: {err}", self.text().setup_failed));
+                self.ui_state.last_error = Some(err);
+            }
+        }
+    }
+
+    pub(super) fn handle_install_done(&mut self, result: Result<BinaryMetadata, String>) {
+        self.binary_state.install_in_flight = false;
+        self.binary_state.setup.installing = false;
+        match result {
+            Ok(metadata) => {
+                self.binary_state.latest_binary_version = None;
+                self.binary_state.last_update_check = None;
+                self.binary_state.setup.pending_install = None;
+                self.apply_binary_metadata(&metadata);
+                self.notify(format!(
+                    "{} {}",
+                    self.text().msg_binary_installed,
+                    metadata.version
+                ));
+                self.close_overlay();
+                self.switch_page(Page::Dashboard);
+                self.maybe_check_binary_update();
+                self.auto_restart_after_change();
+            }
+            Err(err) => {
+                self.binary_state.setup.message =
+                    Some(format!("{}: {err}", self.text().setup_failed));
+                self.ui_state.last_error = Some(err);
+            }
+        }
+    }
+
+    pub(super) fn handle_update_check_done(&mut self, result: Result<String, String>) {
+        self.binary_state.update_check_in_flight = false;
+        match result {
+            Ok(version) => {
+                self.logger.app(
+                    LogLevel::Info,
+                    format!("latest sing-box release: {version}"),
+                );
+                self.binary_state.latest_binary_version = Some(version);
+            }
+            Err(err) => {
+                self.logger.app(
+                    LogLevel::Debug,
+                    format!("sing-box update check failed: {err}"),
+                );
+            }
+        }
+    }
+
+    pub(super) fn handle_rollback_done(&mut self, result: Result<BinaryMetadata, String>) {
+        self.binary_state.setup.rollback_in_flight = false;
+        if self.ui_state.confirm == ConfirmAction::Rollback {
+            self.ui_state.confirm = ConfirmAction::None;
+        }
+        match result {
+            Ok(metadata) => {
+                self.apply_binary_metadata(&metadata);
+                self.notify(format!(
+                    "{} {}",
+                    self.text().msg_binary_switched,
+                    metadata.version
+                ));
+                self.logger.app(
+                    LogLevel::Info,
+                    format!("switched sing-box binary to {}", metadata.version),
+                );
+                self.auto_restart_after_change();
+            }
+            Err(err) => {
+                self.binary_state.setup.message =
+                    Some(format!("{}: {err}", self.text().setup_switch_failed));
+                self.ui_state.last_error = Some(err);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

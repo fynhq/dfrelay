@@ -20,7 +20,6 @@ use super::binary::BinaryManager;
 use super::clash::ClashClient;
 use super::config_gen::{self, ConfigGenError};
 
-const EGRESS_FALLBACK_TEST_URL: &str = "https://cp.cloudflare.com/generate_204";
 const CLASH_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const EGRESS_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const EGRESS_RESPONSE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -34,7 +33,7 @@ pub struct ClashApiInfo {
 pub struct RunningProxy {
     pub child: Child,
     pub pid: u32,
-    pub clash: ClashApiInfo,
+    pub clash_client: ClashClient,
     pub listen_v4: String,
     pub port: u16,
     pub ipv6: bool,
@@ -457,19 +456,22 @@ pub async fn start(
         port: clash_port,
         secret,
     };
-    if let Err(err) = wait_clash_ready(&clash).await {
-        let _ = child.kill().await;
-        remove_child_state(state_path.as_deref());
-        for task in log_tasks {
-            task.abort();
+    let clash_client = match wait_clash_ready(&clash).await {
+        Ok(client) => client,
+        Err(err) => {
+            let _ = child.kill().await;
+            remove_child_state(state_path.as_deref());
+            for task in log_tasks {
+                task.abort();
+            }
+            logger.singbox(LogLevel::Error, format!("startup failed: {err}"));
+            return Err(err);
         }
-        logger.singbox(LogLevel::Error, format!("startup failed: {err}"));
-        return Err(err);
-    }
+    };
     let lan_auth = config
         .lan_auth()
         .map(|(username, password)| (username.to_string(), password.to_string()));
-    let targets = [config.test_url.as_str(), EGRESS_FALLBACK_TEST_URL];
+    let targets = crate::config::probe_targets(&config.test_url);
     let egress_verified = match verify_egress(port, lan_auth.as_ref(), &targets).await {
         Ok(verified) => verified,
         Err(err) => {
@@ -493,7 +495,7 @@ pub async fn start(
     Ok(RunningProxy {
         child,
         pid,
-        clash,
+        clash_client,
         listen_v4: listen_v4.to_string(),
         port,
         ipv6: ipv6_available,
@@ -511,7 +513,7 @@ fn remove_child_state(path: Option<&Path>) {
     }
 }
 
-async fn wait_clash_ready(clash: &ClashApiInfo) -> Result<(), SupervisorError> {
+async fn wait_clash_ready(clash: &ClashApiInfo) -> Result<ClashClient, SupervisorError> {
     let client = ClashClient::new(clash.port, clash.secret.clone());
     let deadline = tokio::time::Instant::now() + CLASH_READY_TIMEOUT;
     loop {
@@ -524,7 +526,7 @@ async fn wait_clash_ready(clash: &ClashApiInfo) -> Result<(), SupervisorError> {
         let attempt =
             tokio::time::timeout(remaining.min(Duration::from_secs(2)), client.proxies()).await;
         if matches!(attempt, Ok(Ok(_))) {
-            return Ok(());
+            return Ok(client);
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -533,11 +535,11 @@ async fn wait_clash_ready(clash: &ClashApiInfo) -> Result<(), SupervisorError> {
 async fn verify_egress(
     port: u16,
     auth: Option<&(String, String)>,
-    targets: &[&str],
+    targets: &[String],
 ) -> Result<bool, String> {
     let mut seen = std::collections::HashSet::new();
     for target in targets {
-        if !seen.insert(*target) {
+        if !seen.insert(target.as_str()) {
             continue;
         }
         match proxy_connect_probe(port, auth, target).await {
@@ -748,6 +750,31 @@ fn random_secret() -> String {
     let rng = SystemRandom::new();
     rng.fill(&mut bytes).expect("system RNG");
     crate::hex::encode(&bytes)
+}
+
+#[cfg(test)]
+pub(crate) fn test_running_proxy(port: u16) -> RunningProxy {
+    let child = tokio::process::Command::new("sleep")
+        .arg("30")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn sleep");
+    let pid = child.id().unwrap_or(0);
+    RunningProxy {
+        child,
+        pid,
+        clash_client: ClashClient::new(1, "test-secret"),
+        listen_v4: "127.0.0.1".to_string(),
+        port,
+        ipv6: false,
+        lan_auth: None,
+        egress_verified: false,
+        signal: ChildSignal::new(pid),
+        state_path: None,
+        log_tasks: Vec::new(),
+    }
 }
 
 #[cfg(test)]

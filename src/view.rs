@@ -11,7 +11,7 @@ use crate::singbox::clash::MetricsSnapshot;
 use crate::singbox::tags;
 use crate::state::{Overlay, Page, ProxyStatus, SettingsItem, SetupState};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeView {
     pub tag: String,
     pub name: String,
@@ -26,7 +26,7 @@ pub enum BinaryStatus {
     UpgradeAvailable,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubscriptionView {
     pub name: String,
     pub url: String,
@@ -38,14 +38,14 @@ pub struct SubscriptionView {
     pub stale: bool,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SubscriptionApplyView {
     pub added: usize,
     pub removed: usize,
     pub auto_changed: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConfigView {
     pub language: Lang,
     pub port: u16,
@@ -171,7 +171,7 @@ pub const fn status_schema_version() -> u32 {
     1
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct View {
     pub config: ConfigView,
     pub lan_password_set: bool,

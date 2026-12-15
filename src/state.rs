@@ -84,7 +84,7 @@ impl ProxyStatus {
     }
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetupState {
     pub candidates: Vec<InboxCandidate>,
     pub message: Option<String>,
@@ -94,7 +94,7 @@ pub struct SetupState {
     pub pending_install: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LineInput {
     pub value: String,
     pub cursor: usize,
@@ -176,7 +176,7 @@ impl LineInput {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubscriptionForm {
     pub editing_id: Option<String>,
     pub name: LineInput,
@@ -218,7 +218,7 @@ pub enum KeywordField {
     Exclude,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KeywordForm {
     pub field: KeywordField,
     pub value: LineInput,
@@ -341,7 +341,7 @@ pub enum SettingsField {
     LanPassword,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettingsForm {
     pub active: SettingsField,
     pub username: LineInput,
@@ -383,7 +383,7 @@ impl SettingsForm {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum EditForm {
     Subscription(SubscriptionForm),
     Keyword(KeywordForm),
@@ -422,7 +422,7 @@ impl EditForm {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Overlay {
     Edit(EditForm),
     Setup { selected: usize },

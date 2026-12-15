@@ -756,4 +756,188 @@ impl App {
                 .await;
         });
     }
+
+    pub(super) fn handle_subscriptions_refreshed(
+        &mut self,
+        seq: u64,
+        runtimes: Vec<SubscriptionRuntime>,
+    ) {
+        self.subscription_state.refreshing_subscriptions = false;
+        let recovery_refresh = self.health.recovery_refresh_pending;
+        self.health.recovery_refresh_pending = false;
+        let mut accepted: HashMap<String, SubscriptionRuntime> = runtimes
+            .into_iter()
+            .filter(|runtime| {
+                self.subscription_state
+                    .subscription_refresh_seq
+                    .get(&runtime.config.id)
+                    == Some(&seq)
+            })
+            .map(|runtime| (runtime.config.id.clone(), runtime))
+            .collect();
+        let mut ordered = Vec::with_capacity(self.config.subscriptions.len());
+        for config in &self.config.subscriptions {
+            let mut runtime = accepted
+                .remove(&config.id)
+                .or_else(|| {
+                    self.subscription_state
+                        .subscriptions
+                        .iter()
+                        .find(|runtime| runtime.config.id == config.id)
+                        .cloned()
+                })
+                .unwrap_or_else(|| empty_runtime(config.clone()));
+            runtime.config = config.clone();
+            ordered.push(runtime);
+        }
+        self.subscription_state
+            .subscription_refresh_seq
+            .retain(|id, _| {
+                self.config
+                    .subscriptions
+                    .iter()
+                    .any(|config| &config.id == id)
+            });
+        if self.handle_suspicious_subscription_result(&ordered, true) {
+            return;
+        }
+        let node_count: usize = ordered.iter().map(|item| item.nodes.len()).sum();
+        let capped = node_count > subscription::MAX_TOTAL_NODES;
+        self.subscription_state.subscriptions = ordered;
+        self.recompute_nodes();
+        self.clear_emergency_all_if_matched();
+        if capped {
+            self.logger.app(
+                LogLevel::Warn,
+                format!(
+                    "node cap reached: {node_count} parsed, {} merged (limit {})",
+                    self.metrics_state.nodes.len(),
+                    subscription::MAX_TOTAL_NODES
+                ),
+            );
+        }
+        let failed_count = self
+            .subscription_state
+            .subscriptions
+            .iter()
+            .filter(|runtime| runtime.config.enabled && runtime.error.is_some())
+            .count();
+        if failed_count > 0 {
+            self.schedule_subscription_retry();
+        } else {
+            self.subscription_refresh_succeeded();
+        }
+        if self.ui_state.page == Page::Logs && self.ui_state.log_follow {
+            self.ui_state.selected = self.max_selection_for(Page::Logs).saturating_sub(1);
+        }
+        self.finalize_subscription_change();
+        let enabled_count = self
+            .subscription_state
+            .subscriptions
+            .iter()
+            .filter(|runtime| runtime.config.enabled)
+            .count();
+        if failed_count == 0 {
+            self.notify(format!(
+                "{}: {node_count}",
+                self.text().msg_subscriptions_refreshed
+            ));
+        } else if failed_count == enabled_count {
+            self.notify(self.text().msg_subscriptions_failed);
+        } else {
+            self.notify(format!(
+                "{}: {failed_count}",
+                self.text().msg_subscriptions_partial
+            ));
+        }
+        let unique_count = self.metrics_state.nodes.len();
+        let count_detail = if unique_count == node_count {
+            format!("subscriptions refreshed: {node_count} nodes")
+        } else {
+            format!("subscriptions refreshed: {node_count} nodes ({unique_count} unique)")
+        };
+        if failed_count == 0 {
+            self.logger.app(LogLevel::Info, count_detail);
+        } else {
+            self.logger.app(
+                LogLevel::Warn,
+                format!("{count_detail}; {failed_count} subscription source(s) failed"),
+            );
+        }
+        if self
+            .subscription_state
+            .pending_restart_subscription
+            .is_some()
+        {
+            self.restart_after_pending_subscription();
+        } else {
+            self.note_subscription_apply();
+        }
+        self.retry_pending_start();
+        if self.proxy_runtime.status == ProxyStatus::Failed {
+            self.maybe_enable_emergency_all("subscription refresh");
+            self.retry_proxy_soon();
+        }
+        if recovery_refresh {
+            self.finish_recovery_refresh();
+        }
+    }
+
+    pub(super) fn handle_subscription_updated(&mut self, seq: u64, runtime: SubscriptionRuntime) {
+        let id = runtime.config.id.clone();
+        let Some(config) = self
+            .config
+            .subscriptions
+            .iter()
+            .find(|config| config.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        if self.subscription_state.subscription_refresh_seq.get(&id) != Some(&seq) {
+            return;
+        }
+        let mut runtime = runtime;
+        runtime.config = config;
+        let name = runtime.config.name.clone();
+        let error = runtime.error.clone();
+        let node_count = runtime.nodes.len();
+        if self.handle_suspicious_subscription_result(std::slice::from_ref(&runtime), false) {
+            return;
+        }
+        if let Some(existing) = self
+            .subscription_state
+            .subscriptions
+            .iter_mut()
+            .find(|item| item.config.id == id)
+        {
+            *existing = runtime;
+        } else {
+            self.subscription_state.subscriptions.push(runtime);
+        }
+        self.recompute_nodes();
+        self.clear_emergency_all_if_matched();
+        self.finalize_subscription_change();
+        if self.proxy_runtime.status == ProxyStatus::Failed {
+            self.maybe_enable_emergency_all("subscription update");
+            self.retry_proxy_soon();
+        }
+        match error {
+            Some(err) => {
+                self.logger.app(
+                    LogLevel::Warn,
+                    format!("subscription {name} refresh failed: {err}"),
+                );
+                self.schedule_subscription_retry();
+            }
+            None => {
+                self.logger.app(
+                    LogLevel::Info,
+                    format!("subscription {name} refreshed: {node_count} nodes"),
+                );
+                self.clear_refresh_retry_if_healthy();
+            }
+        }
+        self.after_subscription_update(&id);
+    }
 }

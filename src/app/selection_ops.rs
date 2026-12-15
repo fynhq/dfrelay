@@ -11,7 +11,7 @@ impl App {
         let Some(proxy) = self.proxy_runtime.proxy.as_ref() else {
             return;
         };
-        let client = ClashClient::new(proxy.clash.port, proxy.clash.secret.clone());
+        let client = proxy.clash_client.clone();
         let generation = self
             .selection_state
             .selection_generation

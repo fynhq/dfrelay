@@ -145,11 +145,7 @@ impl App {
     }
 
     pub(super) fn probe_targets(&self) -> Vec<String> {
-        let mut targets = vec![self.config.test_url.clone()];
-        if !targets.iter().any(|target| target == FALLBACK_TEST_URL) {
-            targets.push(FALLBACK_TEST_URL.to_string());
-        }
-        targets
+        crate::config::probe_targets(&self.config.test_url)
     }
 
     pub(super) fn schedule_no_node_pause(&mut self) {
@@ -195,6 +191,47 @@ impl App {
         self.metrics_state.idle_since = None;
         self.health.last_logged_selection = None;
         self.health.pending_switch_reason = None;
+    }
+
+    pub(super) fn reset_transient_state_for_network_change(&mut self) {
+        let now = Instant::now();
+        self.health.last_probe = None;
+        self.health.last_connections_at = None;
+        self.health.last_proxies_at = None;
+        self.health.fast_probe_pending = true;
+        if !self.health.switch_budget_paused {
+            self.health.pause_until = None;
+        }
+        self.health.no_node_level = 0;
+        self.metrics_state.last_proxy_ips =
+            now.checked_sub(Duration::from_secs(300)).unwrap_or(now);
+        if self.proxy_runtime.status == ProxyStatus::Failed {
+            self.proxy_runtime.restart_at = Some(now);
+        }
+        if let Some(suspect) = self.subscription_state.suspect_refresh.as_mut() {
+            suspect.retry_at = now;
+        }
+        let transient_subscription_error = self
+            .subscription_state
+            .subscriptions
+            .iter()
+            .filter(|runtime| runtime.config.enabled)
+            .any(|runtime| {
+                matches!(
+                    runtime.error_kind,
+                    Some(
+                        subscription::SubscriptionErrorKind::Network
+                            | subscription::SubscriptionErrorKind::Dns
+                            | subscription::SubscriptionErrorKind::RateLimited
+                            | subscription::SubscriptionErrorKind::Server
+                    )
+                )
+            });
+        if transient_subscription_error {
+            self.subscription_state.subscription_refresh_retry_at = None;
+            self.subscription_state.subscription_refresh_backoff = SUBSCRIPTION_REFRESH_MIN_BACKOFF;
+        }
+        self.proxy_runtime.watchdog.arm_grace(now);
     }
 
     pub(super) fn recovery_candidates(&self, trigger: &str) -> Vec<String> {
@@ -277,7 +314,7 @@ impl App {
             self.on_no_healthy_nodes();
             return;
         }
-        let client = ClashClient::new(proxy.clash.port, proxy.clash.secret.clone());
+        let client = proxy.clash_client.clone();
         let targets = self.probe_targets();
         let tx = self.events_tx.clone();
         let logger = self.logger.clone();
@@ -545,13 +582,263 @@ impl App {
             self.notify(self.text().msg_health_new_nodes);
         }
     }
+
+    pub(super) fn handle_recovery_probe(
+        &mut self,
+        epoch: u64,
+        generation: u64,
+        trigger: String,
+        healthy: Vec<(String, u64)>,
+        had_node_failure: bool,
+    ) {
+        self.health.recovery_task = None;
+        if epoch != self.proxy_runtime.epoch || generation != self.health.generation {
+            return;
+        }
+        self.health.recovery_in_flight = false;
+        if self.proxy_runtime.status != ProxyStatus::Running || self.proxy_runtime.proxy.is_none() {
+            self.stats.recovery_aborted = self.stats.recovery_aborted.saturating_add(1);
+            return;
+        }
+        if self.health_target().as_deref() != Some(trigger.as_str()) {
+            self.stats.recovery_aborted = self.stats.recovery_aborted.saturating_add(1);
+            self.reset_health_failures();
+            self.logger.app(
+                LogLevel::Info,
+                "health failover: selection changed before recovery completed",
+            );
+            return;
+        }
+        let Some(target) = choose_recovery_target(
+            self.metrics_state.metrics.selection.selected.as_deref(),
+            &healthy,
+            &self.health.quality,
+        ) else {
+            self.recovery_found_no_target(had_node_failure);
+            return;
+        };
+        let Some(proxy) = self.proxy_runtime.proxy.as_ref() else {
+            self.stats.recovery_aborted = self.stats.recovery_aborted.saturating_add(1);
+            return;
+        };
+        let client = proxy.clash_client.clone();
+        let tag = match &target {
+            RecoveryTarget::Auto => tags::AUTO.to_string(),
+            RecoveryTarget::Node(tag) => tag.clone(),
+        };
+        self.selection_state
+            .selection_generation
+            .fetch_add(1, Ordering::Relaxed);
+        let tx = self.events_tx.clone();
+        let generation = self
+            .selection_state
+            .selection_generation
+            .load(Ordering::Relaxed);
+        let token = self.selection_state.selection_generation.clone();
+        let lock = self.selection_state.selection_lock.clone();
+        self.spawn_guarded(BackgroundTask::Selection, async move {
+            match select_with_generation(client, &tag, &token, &lock, generation, 0).await {
+                Some(Ok(())) => {
+                    let _ = tx
+                        .send(AppEvent::RecoveryApplied {
+                            epoch,
+                            target,
+                            trigger,
+                            generation,
+                        })
+                        .await;
+                }
+                Some(Err(err)) => {
+                    let _ = tx.send(AppEvent::Error(err.to_string())).await;
+                }
+                None => {}
+            }
+        });
+    }
+
+    pub(super) fn handle_recovery_applied(
+        &mut self,
+        epoch: u64,
+        target: RecoveryTarget,
+        trigger: String,
+        generation: u64,
+    ) {
+        if !recovery_completion_allowed(
+            epoch,
+            self.proxy_runtime.epoch,
+            generation,
+            self.selection_state
+                .selection_generation
+                .load(Ordering::Relaxed),
+            &self.proxy_runtime.status,
+            self.proxy_runtime.proxy.is_some(),
+        ) {
+            return;
+        }
+        let (tag, name) = match &target {
+            RecoveryTarget::Auto => {
+                self.selection_state.preferred_node = None;
+                (tags::AUTO.to_string(), String::new())
+            }
+            RecoveryTarget::Node(tag) => {
+                let name = self
+                    .metrics_state
+                    .nodes
+                    .iter()
+                    .find(|node| node.tag == *tag)
+                    .map(|node| node.name.clone())
+                    .unwrap_or_else(|| tag.clone());
+                self.selection_state.preferred_node = Some(tag.clone());
+                (tag.clone(), name)
+            }
+        };
+        self.selection_state.pending_selection = None;
+        self.stats.recovery_selected = self.stats.recovery_selected.saturating_add(1);
+        self.set_switch_reason("recovery");
+        self.health.failures = 0;
+        self.health.failure_tag = None;
+        self.health.no_node_level = 0;
+        self.health.pause_until = None;
+        self.clear_health_error();
+        self.record_auto_switch();
+        self.logger.app(
+            LogLevel::Warn,
+            format!("health failover: {trigger} -> {tag}"),
+        );
+        let label = match target {
+            RecoveryTarget::Auto => self.text().msg_health_auto.to_string(),
+            RecoveryTarget::Node(_) => {
+                format!("{}: {name}", self.text().msg_health_switched)
+            }
+        };
+        self.notify(label);
+        if self.enforce_switch_budget_after_record() {
+            self.logger.app(
+                LogLevel::Warn,
+                "health failover budget reached; automatic recovery paused",
+            );
+        }
+        self.request_metrics_refresh();
+    }
+
+    pub(super) fn handle_health_probe(
+        &mut self,
+        generation: u64,
+        tag: String,
+        outcome: HealthOutcome,
+    ) {
+        if generation != self.health.generation {
+            return;
+        }
+        self.health.probe_in_flight = false;
+        if self.proxy_runtime.status != ProxyStatus::Running {
+            self.reset_health_failures();
+            return;
+        }
+        match outcome {
+            HealthOutcome::Healthy(delay) => {
+                self.health.quality.record_success(&tag, delay);
+                self.metrics_state.node_delays.insert(tag.clone(), delay);
+                if self.health_target().as_deref() != Some(tag.as_str()) {
+                    self.sort_nodes_if_visible();
+                    return;
+                }
+                if !self.proxy_runtime.active_plan_verified {
+                    if let Some(plan) = self.proxy_runtime.last_running_plan.clone() {
+                        self.proxy_runtime.active_plan_verified = true;
+                        self.proxy_runtime.last_canary_at = Some(Instant::now());
+                        self.commit_last_good(&plan);
+                        self.logger.app(
+                            LogLevel::Info,
+                            "data-plane canary verified by a live health probe",
+                        );
+                    }
+                }
+                let budget_paused = self.health.switch_budget_paused
+                    && self
+                        .health
+                        .pause_until
+                        .is_some_and(|at| at > Instant::now());
+                let paused = if budget_paused {
+                    false
+                } else {
+                    let paused = self.health.pause_until.take().is_some();
+                    if paused {
+                        self.health.switch_budget_paused = false;
+                    }
+                    paused
+                };
+                let recovered = paused || self.health.no_node_level > 0;
+                let had_failures = self.health.failures > 0;
+                self.health.no_node_level = 0;
+                self.health.failures = 0;
+                self.health.failure_tag = None;
+                self.clear_health_error();
+                if recovered {
+                    self.logger.app(
+                        LogLevel::Info,
+                        format!("health restored: {tag} ({delay} ms)"),
+                    );
+                } else if had_failures {
+                    self.logger.app(
+                        LogLevel::Info,
+                        format!("health recovered: {tag} ({delay} ms)"),
+                    );
+                }
+                self.sort_nodes_if_visible();
+            }
+            HealthOutcome::Failed => {
+                if self.health_target().as_deref() != Some(tag.as_str()) {
+                    self.reset_health_failures();
+                    return;
+                }
+                self.stats.health_probe_failures_total =
+                    self.stats.health_probe_failures_total.saturating_add(1);
+                self.health.last_failure_at = Some(Instant::now());
+                self.health.last_failure_tag = Some(tag.clone());
+                if self.health.failure_tag.as_deref() != Some(tag.as_str()) {
+                    self.health.failure_tag = Some(tag.clone());
+                    self.health.failures = 0;
+                }
+                self.health.failures += 1;
+                self.health.quality.record_failure(&tag);
+                if self.health.failures == 1 {
+                    self.logger.app(
+                        LogLevel::Info,
+                        format!("health degraded: {tag} (1/{HEALTH_FAILURE_THRESHOLD})"),
+                    );
+                }
+                if self.health.failures >= HEALTH_FAILURE_THRESHOLD
+                    && !self.health.recovery_in_flight
+                    && !self.health.recovery_refresh_pending
+                    && self
+                        .health
+                        .last_recovery
+                        .is_none_or(|at| at.elapsed() >= HEALTH_RECOVERY_COOLDOWN)
+                {
+                    self.start_recovery(tag);
+                }
+            }
+            HealthOutcome::Unavailable => {}
+        }
+    }
 }
 
-async fn probe_proxy_outcome(
+pub(super) async fn probe_proxy_outcome(
     port: u16,
     auth: Option<(String, String)>,
     targets: &[String],
 ) -> HealthOutcome {
+    // A dead local listener is not a node failure; the proxy watchdog restarts the process.
+    match tokio::time::timeout(
+        HEALTH_LOCAL_CONNECT_TIMEOUT,
+        tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {}
+        _ => return HealthOutcome::Unavailable,
+    }
     let mut proxy = match reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) {
         Ok(proxy) => proxy,
         Err(_) => return HealthOutcome::Unavailable,

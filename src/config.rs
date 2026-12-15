@@ -12,6 +12,7 @@ use crate::logging::LogLevel;
 
 pub const DEFAULT_PORT: u16 = 12000;
 pub const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
+pub const FALLBACK_TEST_URL: &str = "https://cp.cloudflare.com/generate_204";
 pub const DEFAULT_TEST_INTERVAL: &str = "3m";
 pub const DEFAULT_IDLE_TIMEOUT: &str = "30m";
 pub const DEFAULT_DNS_SERVERS: [&str; 2] = ["1.1.1.1", "8.8.8.8"];
@@ -41,6 +42,14 @@ pub(crate) fn is_go_duration(value: &str) -> bool {
         rest = &rest[unit.len()..];
     }
     true
+}
+
+pub fn probe_targets(test_url: &str) -> Vec<String> {
+    let mut targets = vec![test_url.to_string()];
+    if !targets.iter().any(|target| target == FALLBACK_TEST_URL) {
+        targets.push(FALLBACK_TEST_URL.to_string());
+    }
+    targets
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

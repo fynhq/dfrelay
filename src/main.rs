@@ -266,25 +266,18 @@ async fn start_daemon(cli: &Cli, paths: &Paths) -> anyhow::Result<()> {
 
     if let Some(marker) = service_marker(paths)? {
         let identity = service_identity(marker)?;
-        match service::control(&identity, ServiceAction::Start, None) {
-            Ok(_) => {
-                wait_for_socket(&socket, Duration::from_secs(20))
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "DFRelay service {} did not expose its control socket; try `dfr restart`",
-                            identity.summary()
-                        )
-                    })?;
-                println!(
-                    "DFRelay started via {}; run `dfr` to attach.",
-                    identity.summary()
-                );
-                report_start(&socket).await;
-                return Ok(());
-            }
-            Err(err) => return Err(err).context("start DFRelay through the service manager"),
-        }
+        let wait_context = format!(
+            "DFRelay service {} did not expose its control socket; try `dfr restart`",
+            identity.summary()
+        );
+        return start_marked_service(
+            &socket,
+            identity,
+            ServiceAction::Start,
+            "start",
+            wait_context,
+        )
+        .await;
     }
 
     ipc::spawn_daemon(cli.config.clone(), cli.data_dir.clone()).context("spawn DFRelay daemon")?;
@@ -408,25 +401,18 @@ async fn restart_daemon(cli: &Cli, paths: &Paths) -> anyhow::Result<()> {
 
     if let Some(marker) = service_marker(paths)? {
         let identity = service_identity(marker)?;
-        match service::control(&identity, ServiceAction::Restart, None) {
-            Ok(_) => {
-                wait_for_socket(&socket, Duration::from_secs(20))
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "DFRelay service {} did not start; check the service manager",
-                            identity.summary()
-                        )
-                    })?;
-                println!(
-                    "DFRelay started via {}; run `dfr` to attach.",
-                    identity.summary()
-                );
-                report_start(&socket).await;
-                return Ok(());
-            }
-            Err(err) => return Err(err).context("restart DFRelay through the service manager"),
-        }
+        let wait_context = format!(
+            "DFRelay service {} did not start; check the service manager",
+            identity.summary()
+        );
+        return start_marked_service(
+            &socket,
+            identity,
+            ServiceAction::Restart,
+            "restart",
+            wait_context,
+        )
+        .await;
     }
 
     ipc::spawn_daemon(cli.config.clone(), cli.data_dir.clone()).context("spawn DFRelay daemon")?;
@@ -643,25 +629,58 @@ async fn report_start(socket: &Path) {
 }
 
 async fn wait_for_socket(socket: &Path, timeout: Duration) -> anyhow::Result<()> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if ipc::daemon_is_running(socket).await {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    bail!("DFRelay daemon did not start; check the log directory")
+    poll_until(timeout, Duration::from_millis(100), || async move {
+        ipc::daemon_is_running(socket).await.then_some(())
+    })
+    .await
+    .ok_or_else(|| anyhow::anyhow!("DFRelay daemon did not start; check the log directory"))
 }
 
 async fn wait_for_socket_gone(socket: &Path, timeout: Duration) -> anyhow::Result<()> {
+    poll_until(timeout, Duration::from_millis(100), || async move {
+        (!ipc::daemon_is_running(socket).await).then_some(())
+    })
+    .await
+    .ok_or_else(|| {
+        anyhow::anyhow!("DFRelay daemon is still running after the service stop request")
+    })
+}
+
+async fn poll_until<T, F, Fut>(timeout: Duration, interval: Duration, mut probe: F) -> Option<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
     let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if !ipc::daemon_is_running(socket).await {
-            return Ok(());
+    loop {
+        if let Some(value) = probe().await {
+            return Some(value);
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        if Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(interval).await;
     }
-    bail!("DFRelay daemon is still running after the service stop request")
+}
+
+async fn start_marked_service(
+    socket: &Path,
+    identity: ServiceIdentity,
+    action: ServiceAction,
+    verb: &str,
+    wait_context: String,
+) -> anyhow::Result<()> {
+    service::control(&identity, action, None)
+        .with_context(|| format!("{verb} DFRelay through the service manager"))?;
+    wait_for_socket(socket, Duration::from_secs(20))
+        .await
+        .with_context(|| wait_context)?;
+    println!(
+        "DFRelay started via {}; run `dfr` to attach.",
+        identity.summary()
+    );
+    report_start(socket).await;
+    Ok(())
 }
 
 async fn wait_for_daemon_lock(data_dir: &Path, timeout: Duration) -> anyhow::Result<()> {
@@ -688,37 +707,41 @@ async fn wait_for_new_daemon(
     old_pid: u32,
     timeout: Duration,
 ) -> anyhow::Result<DaemonStatus> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Ok(status) = ipc::control_status(socket).await {
-            if status.pid != old_pid {
-                return Ok(status);
-            }
+    poll_until(timeout, Duration::from_millis(100), || async move {
+        match ipc::control_status(socket).await {
+            Ok(status) if status.pid != old_pid => Some(status),
+            _ => None,
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    bail!("DFRelay daemon did not restart (pid {old_pid} is still reported)")
+    })
+    .await
+    .ok_or_else(|| {
+        anyhow::anyhow!("DFRelay daemon did not restart (pid {old_pid} is still reported)")
+    })
 }
 
 async fn wait_for_current_daemon(socket: &Path, timeout: Duration) -> anyhow::Result<DaemonStatus> {
-    let deadline = Instant::now() + timeout;
-    let mut last_mismatch = None;
-    while Instant::now() < deadline {
+    let last_mismatch = std::cell::Cell::new(None);
+    let last_mismatch = &last_mismatch;
+    let status = poll_until(timeout, Duration::from_millis(100), || async move {
         match ipc::control_status(socket).await {
-            Ok(status) => return Ok(status),
+            Ok(status) => Some(status),
             Err(err) => {
                 if let Some(daemon_protocol) = ipc::protocol_mismatch(&err) {
-                    last_mismatch = Some(daemon_protocol);
+                    last_mismatch.set(Some(daemon_protocol));
                 }
+                None
             }
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    match last_mismatch {
-        Some(daemon_protocol) => bail!(
-            "DFRelay daemon is still reporting outdated protocol {daemon_protocol}; the service likely runs an older binary"
-        ),
-        None => bail!("DFRelay daemon did not come up after the service restart"),
+    })
+    .await;
+    match status {
+        Some(status) => Ok(status),
+        None => match last_mismatch.get() {
+            Some(daemon_protocol) => bail!(
+                "DFRelay daemon is still reporting outdated protocol {daemon_protocol}; the service likely runs an older binary"
+            ),
+            None => bail!("DFRelay daemon did not come up after the service restart"),
+        },
     }
 }
 

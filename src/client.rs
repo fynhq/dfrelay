@@ -149,8 +149,11 @@ pub async fn run(socket: PathBuf, lang: Lang) -> anyhow::Result<()> {
                                         Instant::now(),
                                     )
                                 });
+                                let changed = view.as_ref() != Some(frame.as_ref());
                                 view = Some(*frame);
-                                needs_draw = true;
+                                if changed {
+                                    needs_draw = true;
+                                }
                             }
                             Ok(ServerMsg::Busy) => {
                                 note = Some(lang.text().msg_attach_busy);

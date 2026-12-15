@@ -30,7 +30,7 @@ use crate::state::{
 use crate::subscription::model::Node;
 use crate::subscription::{self, merge_nodes, SubscriptionRuntime};
 use crate::text::{sanitize_display, sanitize_owned};
-use crate::view::{DaemonStatus, DaemonSubscriptionStatus, DataPlaneStatus};
+use crate::view::{DaemonStatus, DaemonSubscriptionStatus, DataPlaneStatus, View};
 
 mod binary_state;
 mod health;
@@ -78,7 +78,6 @@ const HEALTH_FAILURE_THRESHOLD: u32 = 3;
 const HEALTH_RECOVERY_COOLDOWN: Duration = Duration::from_secs(120);
 const HEALTH_NO_NODE_BACKOFF_SECS: [u64; 3] = [60, 120, 300];
 const HEALTH_REFRESH_COOLDOWN: Duration = Duration::from_secs(600);
-const FALLBACK_TEST_URL: &str = "https://cp.cloudflare.com/generate_204";
 const AUTO_SWITCH_BUDGET: usize = 6;
 const AUTO_SWITCH_WINDOW: Duration = Duration::from_secs(60 * 60);
 const AUTO_SWITCH_PAUSE: Duration = Duration::from_secs(10 * 60);
@@ -102,6 +101,16 @@ const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
 const IDLE_METRICS_INTERVAL: Duration = Duration::from_secs(3);
 const PROXIES_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+const METRICS_RESTART_MIN_INTERVAL: Duration = Duration::from_secs(5);
+const HEALTH_LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const WATCHDOG_API_STALE: Duration = Duration::from_secs(60);
+const WATCHDOG_PORT_DOWN: Duration = Duration::from_secs(30);
+const WATCHDOG_PORT_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+const WATCHDOG_PORT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const WATCHDOG_STARTUP_GRACE: Duration = Duration::from_secs(20);
+const WATCHDOG_RESET_GRACE: Duration = Duration::from_secs(30);
+const WATCHDOG_STABLE_WINDOW: Duration = Duration::from_secs(30 * 60);
+const WATCHDOG_IMMEDIATE_TRIPS: u32 = 3;
 const EVENT_QUEUE_WARN_DEPTH: usize = 64;
 const EVENT_QUEUE_LOG_INTERVAL: Duration = Duration::from_secs(300);
 const EVENT_CHANNEL_CAPACITY: usize = 4096;
@@ -272,6 +281,7 @@ pub enum BackgroundTask {
     BinaryUpdateCheck,
     Preflight,
     Metrics,
+    WatchdogProbe,
     DelayTest,
     Selection,
     Ipc,
@@ -325,6 +335,10 @@ pub enum AppEvent {
         generation: u64,
         tag: String,
         outcome: HealthOutcome,
+    },
+    WatchdogPortProbe {
+        epoch: u64,
+        ok: bool,
     },
     RecoveryProbe {
         epoch: u64,
@@ -413,6 +427,7 @@ pub struct App {
     events_rx: Receiver<AppEvent>,
     event_queue_pressure: Arc<ipc::EventQueuePressure>,
     clients: HashMap<u64, ClientHandle>,
+    last_published_view: Option<Arc<View>>,
 }
 
 impl App {
@@ -628,6 +643,7 @@ impl App {
             events_rx,
             event_queue_pressure: Arc::new(ipc::EventQueuePressure::new()),
             clients: HashMap::new(),
+            last_published_view: None,
         };
         if has_enabled && !startup_cache_fresh {
             app.refresh_subscriptions();
@@ -781,544 +797,42 @@ impl App {
                 self.finish_restart_after_preflight(id, *plan, result);
             }
             AppEvent::Subscriptions { seq, runtimes } => {
-                self.subscription_state.refreshing_subscriptions = false;
-                let recovery_refresh = self.health.recovery_refresh_pending;
-                self.health.recovery_refresh_pending = false;
-                let mut accepted: HashMap<String, SubscriptionRuntime> = runtimes
-                    .into_iter()
-                    .filter(|runtime| {
-                        self.subscription_state
-                            .subscription_refresh_seq
-                            .get(&runtime.config.id)
-                            == Some(&seq)
-                    })
-                    .map(|runtime| (runtime.config.id.clone(), runtime))
-                    .collect();
-                let mut ordered = Vec::with_capacity(self.config.subscriptions.len());
-                for config in &self.config.subscriptions {
-                    let mut runtime = accepted
-                        .remove(&config.id)
-                        .or_else(|| {
-                            self.subscription_state
-                                .subscriptions
-                                .iter()
-                                .find(|runtime| runtime.config.id == config.id)
-                                .cloned()
-                        })
-                        .unwrap_or_else(|| empty_runtime(config.clone()));
-                    runtime.config = config.clone();
-                    ordered.push(runtime);
-                }
-                self.subscription_state
-                    .subscription_refresh_seq
-                    .retain(|id, _| {
-                        self.config
-                            .subscriptions
-                            .iter()
-                            .any(|config| &config.id == id)
-                    });
-                if self.handle_suspicious_subscription_result(&ordered, true) {
-                    return;
-                }
-                let node_count: usize = ordered.iter().map(|item| item.nodes.len()).sum();
-                let capped = node_count > subscription::MAX_TOTAL_NODES;
-                self.subscription_state.subscriptions = ordered;
-                self.recompute_nodes();
-                self.clear_emergency_all_if_matched();
-                if capped {
-                    self.logger.app(
-                        LogLevel::Warn,
-                        format!(
-                            "node cap reached: {node_count} parsed, {} merged (limit {})",
-                            self.metrics_state.nodes.len(),
-                            subscription::MAX_TOTAL_NODES
-                        ),
-                    );
-                }
-                let failed_count = self
-                    .subscription_state
-                    .subscriptions
-                    .iter()
-                    .filter(|runtime| runtime.config.enabled && runtime.error.is_some())
-                    .count();
-                if failed_count > 0 {
-                    self.schedule_subscription_retry();
-                } else {
-                    self.subscription_refresh_succeeded();
-                }
-                if self.ui_state.page == Page::Logs && self.ui_state.log_follow {
-                    self.ui_state.selected = self.max_selection_for(Page::Logs).saturating_sub(1);
-                }
-                self.finalize_subscription_change();
-                let enabled_count = self
-                    .subscription_state
-                    .subscriptions
-                    .iter()
-                    .filter(|runtime| runtime.config.enabled)
-                    .count();
-                if failed_count == 0 {
-                    self.notify(format!(
-                        "{}: {node_count}",
-                        self.text().msg_subscriptions_refreshed
-                    ));
-                } else if failed_count == enabled_count {
-                    self.notify(self.text().msg_subscriptions_failed);
-                } else {
-                    self.notify(format!(
-                        "{}: {failed_count}",
-                        self.text().msg_subscriptions_partial
-                    ));
-                }
-                let unique_count = self.metrics_state.nodes.len();
-                let count_detail = if unique_count == node_count {
-                    format!("subscriptions refreshed: {node_count} nodes")
-                } else {
-                    format!("subscriptions refreshed: {node_count} nodes ({unique_count} unique)")
-                };
-                if failed_count == 0 {
-                    self.logger.app(LogLevel::Info, count_detail);
-                } else {
-                    self.logger.app(
-                        LogLevel::Warn,
-                        format!("{count_detail}; {failed_count} subscription source(s) failed"),
-                    );
-                }
-                if self
-                    .subscription_state
-                    .pending_restart_subscription
-                    .is_some()
-                {
-                    self.restart_after_pending_subscription();
-                } else {
-                    self.note_subscription_apply();
-                }
-                self.retry_pending_start();
-                if self.proxy_runtime.status == ProxyStatus::Failed {
-                    self.maybe_enable_emergency_all("subscription refresh");
-                    self.retry_proxy_soon();
-                }
-                if recovery_refresh {
-                    self.finish_recovery_refresh();
-                }
+                self.handle_subscriptions_refreshed(seq, runtimes);
             }
             AppEvent::SubscriptionUpdated { seq, runtime } => {
-                let id = runtime.config.id.clone();
-                let Some(config) = self
-                    .config
-                    .subscriptions
-                    .iter()
-                    .find(|config| config.id == id)
-                    .cloned()
-                else {
-                    return;
-                };
-                if self.subscription_state.subscription_refresh_seq.get(&id) != Some(&seq) {
-                    return;
-                }
-                let mut runtime = runtime;
-                runtime.config = config;
-                let name = runtime.config.name.clone();
-                let error = runtime.error.clone();
-                let node_count = runtime.nodes.len();
-                if self.handle_suspicious_subscription_result(std::slice::from_ref(&runtime), false)
-                {
-                    return;
-                }
-                if let Some(existing) = self
-                    .subscription_state
-                    .subscriptions
-                    .iter_mut()
-                    .find(|item| item.config.id == id)
-                {
-                    *existing = runtime;
-                } else {
-                    self.subscription_state.subscriptions.push(runtime);
-                }
-                self.recompute_nodes();
-                self.clear_emergency_all_if_matched();
-                self.finalize_subscription_change();
-                if self.proxy_runtime.status == ProxyStatus::Failed {
-                    self.maybe_enable_emergency_all("subscription update");
-                    self.retry_proxy_soon();
-                }
-                match error {
-                    Some(err) => {
-                        self.logger.app(
-                            LogLevel::Warn,
-                            format!("subscription {name} refresh failed: {err}"),
-                        );
-                        self.schedule_subscription_retry();
-                    }
-                    None => {
-                        self.logger.app(
-                            LogLevel::Info,
-                            format!("subscription {name} refreshed: {node_count} nodes"),
-                        );
-                        self.clear_refresh_retry_if_healthy();
-                    }
-                }
-                self.after_subscription_update(&id);
+                self.handle_subscription_updated(seq, runtime);
             }
             AppEvent::DownloadDone(result) => {
-                self.binary_state.setup.downloading = false;
-                match result {
-                    Ok(metadata) => {
-                        self.binary_state.latest_binary_version = Some(metadata.version.clone());
-                        self.binary_state.last_update_check = Some(Instant::now());
-                        self.apply_binary_metadata(&metadata);
-                        self.notify(format!(
-                            "{} {}",
-                            self.text().msg_binary_installed,
-                            metadata.version
-                        ));
-                        self.close_overlay();
-                        self.switch_page(Page::Dashboard);
-                        self.auto_restart_after_change();
-                    }
-                    Err(err) => {
-                        self.binary_state.setup.message =
-                            Some(format!("{}: {err}", self.text().setup_failed));
-                        self.ui_state.last_error = Some(err);
-                    }
-                }
+                self.handle_download_done(result);
             }
             AppEvent::InstallDone(result) => {
-                self.binary_state.install_in_flight = false;
-                self.binary_state.setup.installing = false;
-                match result {
-                    Ok(metadata) => {
-                        self.binary_state.latest_binary_version = None;
-                        self.binary_state.last_update_check = None;
-                        self.binary_state.setup.pending_install = None;
-                        self.apply_binary_metadata(&metadata);
-                        self.notify(format!(
-                            "{} {}",
-                            self.text().msg_binary_installed,
-                            metadata.version
-                        ));
-                        self.close_overlay();
-                        self.switch_page(Page::Dashboard);
-                        self.maybe_check_binary_update();
-                        self.auto_restart_after_change();
-                    }
-                    Err(err) => {
-                        self.binary_state.setup.message =
-                            Some(format!("{}: {err}", self.text().setup_failed));
-                        self.ui_state.last_error = Some(err);
-                    }
-                }
+                self.handle_install_done(result);
             }
             AppEvent::ProxyStarted {
                 epoch,
                 plan,
                 result,
             } => {
-                if epoch != self.proxy_runtime.epoch {
-                    return;
-                }
-                self.proxy_runtime.start_task = None;
-                match result {
-                    Ok(proxy) => {
-                        let clash = proxy.clash.clone();
-                        let ipv6 = proxy.ipv6;
-                        let egress_verified = proxy.egress_verified;
-                        self.startup_lkg_active = false;
-                        self.proxy_runtime.proxy = Some(proxy);
-                        self.proxy_runtime.status = ProxyStatus::Running;
-                        self.proxy_runtime.restart_phase = RestartPhase::Idle;
-                        self.selection_state.pending_auto_start = false;
-                        self.proxy_runtime.started_at = Some(Instant::now());
-                        self.proxy_runtime.restart_at = None;
-                        self.proxy_runtime.stable_reset_at =
-                            Some(Instant::now() + Duration::from_secs(60));
-                        self.proxy_runtime.active_plan_verified = egress_verified;
-                        self.proxy_runtime.last_canary_at = egress_verified.then(Instant::now);
-                        if egress_verified {
-                            self.commit_last_good(&plan);
-                        }
-                        self.proxy_runtime.last_running_plan = Some(*plan);
-                        self.proxy_runtime.restart_fallback_plan = None;
-                        self.metrics_state.last_totals = None;
-                        self.metrics_state.up_speed = 0.0;
-                        self.metrics_state.down_speed = 0.0;
-                        self.ui_state.last_error = None;
-                        self.reset_health_state();
-                        self.metrics_state.proxy_ip_backoff_secs = 5;
-                        self.metrics_state.proxy_ip_failures = 0;
-                        self.start_metrics(epoch, clash.port, clash.secret.clone());
-                        self.apply_pending_selection();
-                        self.reconcile_subscription_apply_after_start();
-                        self.refresh_proxy_ips();
-                        if self.ui_state.page == Page::Nodes {
-                            self.maybe_test_node_delays(false);
-                        }
-                        let message = if self.config.enable_ipv6 && !ipv6 {
-                            format!(
-                                "{} · {}",
-                                self.text().msg_singbox_started,
-                                self.text().msg_ipv6_fallback
-                            )
-                        } else {
-                            self.text().msg_singbox_started.to_string()
-                        };
-                        self.notify(message);
-                        self.ack_pending_start(true, "proxy started");
-                        self.logger.app(
-                            LogLevel::Info,
-                            format!("sing-box running (pid {})", self.proxy_pid()),
-                        );
-                    }
-                    Err(err) => {
-                        self.logger
-                            .app(LogLevel::Error, format!("sing-box start failed: {err}"));
-                        let fallback = self.proxy_runtime.restart_fallback_plan.take();
-                        if let Some(fallback) =
-                            fallback.filter(|fallback| fallback != plan.as_ref())
-                        {
-                            if self.subscription_state.pending_refresh_apply.is_some() {
-                                self.subscription_state.apply_retry_at =
-                                    Some(Instant::now() + SUBSCRIPTION_APPLY_FAILURE_COOLDOWN);
-                            }
-                            self.proxy_runtime.status = ProxyStatus::Failed;
-                            self.proxy_runtime.restart_phase = RestartPhase::Starting;
-                            self.logger.app(
-                                LogLevel::Warn,
-                                "new configuration failed to start; restoring the previous node set with current settings",
-                            );
-                            match self.start_proxy_with_plan(fallback, None) {
-                                Ok(()) => return,
-                                Err(fallback_err) => {
-                                    self.logger.app(
-                                        LogLevel::Error,
-                                        format!(
-                                            "previous runtime plan also failed: {fallback_err}"
-                                        ),
-                                    );
-                                }
-                            }
-                        }
-                        if self.promote_latest_cache_after_lkg_failure() {
-                            self.logger.app(
-                                LogLevel::Warn,
-                                "last-known-good failed to start; retrying with the latest fetched nodes",
-                            );
-                        }
-                        self.proxy_runtime.status = ProxyStatus::Failed;
-                        self.proxy_runtime.active_plan_verified = false;
-                        self.proxy_runtime.last_canary_at = None;
-                        self.proxy_runtime.restart_phase = RestartPhase::Idle;
-                        self.selection_state.pending_auto_start = false;
-                        self.proxy_runtime.topology.clear();
-                        self.proxy_runtime.stable_reset_at = None;
-                        self.ui_state.last_error = Some(err);
-                        let detail = self.ui_state.last_error.clone().unwrap_or_default();
-                        self.ack_pending_start(false, format!("proxy start failed: {detail}"));
-                        self.schedule_restart();
-                    }
-                }
+                self.handle_proxy_started(epoch, plan, result);
             }
             AppEvent::ProxyStopped { epoch } => {
-                if epoch != self.proxy_runtime.epoch {
-                    return;
-                }
-                self.proxy_runtime.stop_task = None;
-                self.proxy_runtime.status = ProxyStatus::Stopped;
-                self.proxy_runtime.active_plan_verified = false;
-                self.proxy_runtime.last_canary_at = None;
-                self.selection_state.pending_auto_start = false;
-                self.proxy_runtime.topology.clear();
-                self.proxy_runtime.started_at = None;
-                self.proxy_runtime.restart_attempts = 0;
-                self.proxy_runtime.restart_at = None;
-                self.proxy_runtime.stable_reset_at = None;
-                if self.ui_state.confirm == ConfirmAction::Restart {
-                    self.ui_state.confirm = ConfirmAction::None;
-                }
-                self.reset_metrics();
-                let restart_plan = match std::mem::take(&mut self.proxy_runtime.restart_phase) {
-                    RestartPhase::Stopping { plan } => Some(*plan),
-                    _ => None,
-                };
-                if restart_plan.is_some() {
-                    self.proxy_runtime.restart_phase = RestartPhase::Starting;
-                }
-                if let Some(plan) = restart_plan {
-                    let fallback = self.safe_fallback_plan(&plan);
-                    if let Err(err) = self.start_proxy_with_plan(plan, fallback.clone()) {
-                        self.logger.app(
-                            LogLevel::Error,
-                            format!("restart plan failed validation: {err}"),
-                        );
-                        if let Some(fallback) = fallback {
-                            if self.start_proxy_with_plan(fallback, None).is_ok() {
-                                return;
-                            }
-                        }
-                        self.proxy_runtime.restart_phase = RestartPhase::Idle;
-                        self.ui_state.last_error = Some(err);
-                        self.schedule_restart();
-                    }
-                }
+                self.handle_proxy_stopped(epoch);
             }
             AppEvent::Connections { epoch, snapshot } => {
-                if epoch != self.proxy_runtime.epoch {
-                    return;
-                }
-                let now = Instant::now();
-                if let Some((up, down, at)) = self.metrics_state.last_totals {
-                    let seconds = now.duration_since(at).as_secs_f64();
-                    if seconds >= 0.2 {
-                        self.metrics_state.up_speed =
-                            snapshot.upload_total.saturating_sub(up) as f64 / seconds;
-                        self.metrics_state.down_speed =
-                            snapshot.download_total.saturating_sub(down) as f64 / seconds;
-                    }
-                }
-                self.metrics_state.last_totals =
-                    Some((snapshot.upload_total, snapshot.download_total, now));
-                self.health.last_connections_at = Some(now);
-                let connection_ids = snapshot
-                    .connections
-                    .iter()
-                    .take(MAX_HEALTH_CONNECTION_IDS)
-                    .map(|connection| connection_id_hash(&connection.id));
-                let new_connection = connection_ids
-                    .clone()
-                    .any(|id| !self.health.connection_ids.contains(&id));
-                self.health.connection_ids.clear();
-                self.health.connection_ids.extend(connection_ids);
-                // Probes and proxy-IP lookups create their own connections through the
-                // proxy; ignoring them while in flight avoids a self-triggered probe loop.
-                if new_connection
-                    && !self.metrics_state.proxy_ips_in_flight
-                    && !self.health.probe_in_flight
-                {
-                    self.health.last_activity = Some(now);
-                    self.health.fast_probe_pending = true;
-                }
-                self.metrics_state.metrics.upload_total = snapshot.upload_total;
-                self.metrics_state.metrics.download_total = snapshot.download_total;
-                self.metrics_state.metrics.connections = snapshot.connections;
-                self.metrics_state.metrics.total_connections = snapshot.total_connections;
-                self.reindex_connection_selection();
-                if snapshot.total_connections == 0 {
-                    self.metrics_state.idle_since.get_or_insert(now);
-                } else {
-                    self.metrics_state.idle_since = None;
-                }
+                self.handle_connections(epoch, snapshot);
             }
             AppEvent::Proxies { epoch, snapshot } => {
-                if epoch != self.proxy_runtime.epoch {
-                    return;
-                }
-                let now = Instant::now();
-                self.health.last_proxies_at = Some(now);
-                self.metrics_state.metrics.selection = snapshot.selection;
-                for (tag, delay) in snapshot.node_delays {
-                    self.metrics_state.node_delays.insert(tag, delay);
-                }
-                self.observe_selection_change(now);
-                self.sort_nodes_if_visible();
+                self.handle_proxies(epoch, snapshot);
+            }
+            AppEvent::WatchdogPortProbe { epoch, ok } => {
+                self.on_watchdog_port_probe(epoch, ok);
             }
             AppEvent::HealthProbe {
                 generation,
                 tag,
                 outcome,
             } => {
-                if generation != self.health.generation {
-                    return;
-                }
-                self.health.probe_in_flight = false;
-                if self.proxy_runtime.status != ProxyStatus::Running {
-                    self.reset_health_failures();
-                    return;
-                }
-                match outcome {
-                    HealthOutcome::Healthy(delay) => {
-                        self.health.quality.record_success(&tag, delay);
-                        self.metrics_state.node_delays.insert(tag.clone(), delay);
-                        if self.health_target().as_deref() != Some(tag.as_str()) {
-                            self.sort_nodes_if_visible();
-                            return;
-                        }
-                        if !self.proxy_runtime.active_plan_verified {
-                            if let Some(plan) = self.proxy_runtime.last_running_plan.clone() {
-                                self.proxy_runtime.active_plan_verified = true;
-                                self.proxy_runtime.last_canary_at = Some(Instant::now());
-                                self.commit_last_good(&plan);
-                                self.logger.app(
-                                    LogLevel::Info,
-                                    "data-plane canary verified by a live health probe",
-                                );
-                            }
-                        }
-                        let budget_paused = self.health.switch_budget_paused
-                            && self
-                                .health
-                                .pause_until
-                                .is_some_and(|at| at > Instant::now());
-                        let paused = if budget_paused {
-                            false
-                        } else {
-                            let paused = self.health.pause_until.take().is_some();
-                            if paused {
-                                self.health.switch_budget_paused = false;
-                            }
-                            paused
-                        };
-                        let recovered = paused || self.health.no_node_level > 0;
-                        let had_failures = self.health.failures > 0;
-                        self.health.no_node_level = 0;
-                        self.health.failures = 0;
-                        self.health.failure_tag = None;
-                        self.clear_health_error();
-                        if recovered {
-                            self.logger.app(
-                                LogLevel::Info,
-                                format!("health restored: {tag} ({delay} ms)"),
-                            );
-                        } else if had_failures {
-                            self.logger.app(
-                                LogLevel::Info,
-                                format!("health recovered: {tag} ({delay} ms)"),
-                            );
-                        }
-                        self.sort_nodes_if_visible();
-                    }
-                    HealthOutcome::Failed => {
-                        if self.health_target().as_deref() != Some(tag.as_str()) {
-                            self.reset_health_failures();
-                            return;
-                        }
-                        self.stats.health_probe_failures_total =
-                            self.stats.health_probe_failures_total.saturating_add(1);
-                        self.health.last_failure_at = Some(Instant::now());
-                        self.health.last_failure_tag = Some(tag.clone());
-                        if self.health.failure_tag.as_deref() != Some(tag.as_str()) {
-                            self.health.failure_tag = Some(tag.clone());
-                            self.health.failures = 0;
-                        }
-                        self.health.failures += 1;
-                        self.health.quality.record_failure(&tag);
-                        if self.health.failures == 1 {
-                            self.logger.app(
-                                LogLevel::Info,
-                                format!("health degraded: {tag} (1/{HEALTH_FAILURE_THRESHOLD})"),
-                            );
-                        }
-                        if self.health.failures >= HEALTH_FAILURE_THRESHOLD
-                            && !self.health.recovery_in_flight
-                            && !self.health.recovery_refresh_pending
-                            && self
-                                .health
-                                .last_recovery
-                                .is_none_or(|at| at.elapsed() >= HEALTH_RECOVERY_COOLDOWN)
-                        {
-                            self.start_recovery(tag);
-                        }
-                    }
-                    HealthOutcome::Unavailable => {}
-                }
+                self.handle_health_probe(generation, tag, outcome);
             }
             AppEvent::RecoveryProbe {
                 epoch,
@@ -1327,71 +841,7 @@ impl App {
                 healthy,
                 had_node_failure,
             } => {
-                self.health.recovery_task = None;
-                if epoch != self.proxy_runtime.epoch || generation != self.health.generation {
-                    return;
-                }
-                self.health.recovery_in_flight = false;
-                if self.proxy_runtime.status != ProxyStatus::Running
-                    || self.proxy_runtime.proxy.is_none()
-                {
-                    self.stats.recovery_aborted = self.stats.recovery_aborted.saturating_add(1);
-                    return;
-                }
-                if self.health_target().as_deref() != Some(trigger.as_str()) {
-                    self.stats.recovery_aborted = self.stats.recovery_aborted.saturating_add(1);
-                    self.reset_health_failures();
-                    self.logger.app(
-                        LogLevel::Info,
-                        "health failover: selection changed before recovery completed",
-                    );
-                    return;
-                }
-                let Some(target) = choose_recovery_target(
-                    self.metrics_state.metrics.selection.selected.as_deref(),
-                    &healthy,
-                    &self.health.quality,
-                ) else {
-                    self.recovery_found_no_target(had_node_failure);
-                    return;
-                };
-                let Some(proxy) = self.proxy_runtime.proxy.as_ref() else {
-                    self.stats.recovery_aborted = self.stats.recovery_aborted.saturating_add(1);
-                    return;
-                };
-                let client = ClashClient::new(proxy.clash.port, proxy.clash.secret.clone());
-                let tag = match &target {
-                    RecoveryTarget::Auto => tags::AUTO.to_string(),
-                    RecoveryTarget::Node(tag) => tag.clone(),
-                };
-                self.selection_state
-                    .selection_generation
-                    .fetch_add(1, Ordering::Relaxed);
-                let tx = self.events_tx.clone();
-                let generation = self
-                    .selection_state
-                    .selection_generation
-                    .load(Ordering::Relaxed);
-                let token = self.selection_state.selection_generation.clone();
-                let lock = self.selection_state.selection_lock.clone();
-                self.spawn_guarded(BackgroundTask::Selection, async move {
-                    match select_with_generation(client, &tag, &token, &lock, generation, 0).await {
-                        Some(Ok(())) => {
-                            let _ = tx
-                                .send(AppEvent::RecoveryApplied {
-                                    epoch,
-                                    target,
-                                    trigger,
-                                    generation,
-                                })
-                                .await;
-                        }
-                        Some(Err(err)) => {
-                            let _ = tx.send(AppEvent::Error(err.to_string())).await;
-                        }
-                        None => {}
-                    }
-                });
+                self.handle_recovery_probe(epoch, generation, trigger, healthy, had_node_failure);
             }
             AppEvent::RecoveryApplied {
                 epoch,
@@ -1399,62 +849,7 @@ impl App {
                 trigger,
                 generation,
             } => {
-                if !recovery_completion_allowed(
-                    epoch,
-                    self.proxy_runtime.epoch,
-                    generation,
-                    self.selection_state
-                        .selection_generation
-                        .load(Ordering::Relaxed),
-                    &self.proxy_runtime.status,
-                    self.proxy_runtime.proxy.is_some(),
-                ) {
-                    return;
-                }
-                let (tag, name) = match &target {
-                    RecoveryTarget::Auto => {
-                        self.selection_state.preferred_node = None;
-                        (tags::AUTO.to_string(), String::new())
-                    }
-                    RecoveryTarget::Node(tag) => {
-                        let name = self
-                            .metrics_state
-                            .nodes
-                            .iter()
-                            .find(|node| node.tag == *tag)
-                            .map(|node| node.name.clone())
-                            .unwrap_or_else(|| tag.clone());
-                        self.selection_state.preferred_node = Some(tag.clone());
-                        (tag.clone(), name)
-                    }
-                };
-                self.selection_state.pending_selection = None;
-                self.stats.recovery_selected = self.stats.recovery_selected.saturating_add(1);
-                self.set_switch_reason("recovery");
-                self.health.failures = 0;
-                self.health.failure_tag = None;
-                self.health.no_node_level = 0;
-                self.health.pause_until = None;
-                self.clear_health_error();
-                self.record_auto_switch();
-                self.logger.app(
-                    LogLevel::Warn,
-                    format!("health failover: {trigger} -> {tag}"),
-                );
-                let label = match target {
-                    RecoveryTarget::Auto => self.text().msg_health_auto.to_string(),
-                    RecoveryTarget::Node(_) => {
-                        format!("{}: {name}", self.text().msg_health_switched)
-                    }
-                };
-                self.notify(label);
-                if self.enforce_switch_budget_after_record() {
-                    self.logger.app(
-                        LogLevel::Warn,
-                        "health failover budget reached; automatic recovery paused",
-                    );
-                }
-                self.request_metrics_refresh();
+                self.handle_recovery_applied(epoch, target, trigger, generation);
             }
             AppEvent::ProxyIps { epoch, ips, errors } => {
                 if epoch != self.proxy_runtime.epoch {
@@ -1559,48 +954,10 @@ impl App {
                 }
             }
             AppEvent::UpdateCheckDone(result) => {
-                self.binary_state.update_check_in_flight = false;
-                match result {
-                    Ok(version) => {
-                        self.logger.app(
-                            LogLevel::Info,
-                            format!("latest sing-box release: {version}"),
-                        );
-                        self.binary_state.latest_binary_version = Some(version);
-                    }
-                    Err(err) => {
-                        self.logger.app(
-                            LogLevel::Debug,
-                            format!("sing-box update check failed: {err}"),
-                        );
-                    }
-                }
+                self.handle_update_check_done(result);
             }
             AppEvent::RollbackDone(result) => {
-                self.binary_state.setup.rollback_in_flight = false;
-                if self.ui_state.confirm == ConfirmAction::Rollback {
-                    self.ui_state.confirm = ConfirmAction::None;
-                }
-                match result {
-                    Ok(metadata) => {
-                        self.apply_binary_metadata(&metadata);
-                        self.notify(format!(
-                            "{} {}",
-                            self.text().msg_binary_switched,
-                            metadata.version
-                        ));
-                        self.logger.app(
-                            LogLevel::Info,
-                            format!("switched sing-box binary to {}", metadata.version),
-                        );
-                        self.auto_restart_after_change();
-                    }
-                    Err(err) => {
-                        self.binary_state.setup.message =
-                            Some(format!("{}: {err}", self.text().setup_switch_failed));
-                        self.ui_state.last_error = Some(err);
-                    }
-                }
+                self.handle_rollback_done(result);
             }
             AppEvent::Info(message) => {
                 self.notify(message.clone());
@@ -1637,7 +994,7 @@ impl App {
                         }
                         self.sort_nodes_if_visible();
                         self.remember_cursor();
-                        self.broadcast_view();
+                        self.send_view_to_viewer(true);
                     }
                 }
             }
@@ -1648,6 +1005,7 @@ impl App {
                         self.metrics_state
                             .viewer_active
                             .store(false, Ordering::Relaxed);
+                        self.last_published_view = None;
                     }
                 }
             }
@@ -1797,11 +1155,20 @@ impl App {
         self.metrics_state.metrics_wake.notify_one();
     }
 
-    fn broadcast_view(&self) {
+    fn send_view_to_viewer(&mut self, force: bool) {
         if !self.has_viewer() {
             return;
         }
         let view = Arc::new(self.view());
+        if !force
+            && self
+                .last_published_view
+                .as_deref()
+                .is_some_and(|previous| previous == view.as_ref())
+        {
+            return;
+        }
+        self.last_published_view = Some(view.clone());
         for client in self.clients.values().filter(|client| client.viewer) {
             client.tx.send_view(view.clone());
         }
@@ -1853,7 +1220,10 @@ impl App {
                 self.proxy_runtime.status = ProxyStatus::Stopped;
             }
             BackgroundTask::ProxyIps => self.metrics_state.proxy_ips_in_flight = false,
-            BackgroundTask::DelaySweep => self.metrics_state.delay_sweep_running = false,
+            BackgroundTask::DelaySweep => {
+                self.metrics_state.delay_sweep_running = false;
+                self.metrics_state.delay_testing.clear();
+            }
             BackgroundTask::HealthProbe => self.health.probe_in_flight = false,
             BackgroundTask::Recovery => {
                 self.health.recovery_task = None;
@@ -1871,6 +1241,9 @@ impl App {
             }
             BackgroundTask::Metrics => {
                 self.proxy_runtime.metrics_task = None;
+            }
+            BackgroundTask::WatchdogProbe => {
+                self.proxy_runtime.watchdog.clear_probe_in_flight();
             }
             BackgroundTask::DelayTest => {
                 self.metrics_state.delay_testing.clear();
@@ -1909,9 +1282,7 @@ impl App {
     }
 
     fn publish_view(&mut self) {
-        if self.has_viewer() {
-            self.broadcast_view();
-        }
+        self.send_view_to_viewer(false);
     }
 
     pub fn notify(&mut self, message: impl Into<String>) {
@@ -2106,46 +1477,11 @@ impl App {
                 "system resume or wall-clock jump detected ({jump}s); revalidating runtime state"
             ),
         );
-        self.health.last_probe = None;
-        self.health.last_connections_at = None;
-        self.health.last_proxies_at = None;
-        self.health.fast_probe_pending = true;
-        if !self.health.switch_budget_paused {
-            self.health.pause_until = None;
-        }
         let now_instant = Instant::now();
         self.metrics_state.last_local_ips = now_instant
             .checked_sub(Duration::from_secs(30))
             .unwrap_or(now_instant);
-        self.metrics_state.last_proxy_ips = now_instant
-            .checked_sub(Duration::from_secs(300))
-            .unwrap_or(now_instant);
-        if self.proxy_runtime.status == ProxyStatus::Failed {
-            self.proxy_runtime.restart_at = Some(now_instant);
-        }
-        if let Some(suspect) = self.subscription_state.suspect_refresh.as_mut() {
-            suspect.retry_at = now_instant;
-        }
-        let transient_subscription_error = self
-            .subscription_state
-            .subscriptions
-            .iter()
-            .filter(|runtime| runtime.config.enabled)
-            .any(|runtime| {
-                matches!(
-                    runtime.error_kind,
-                    Some(
-                        subscription::SubscriptionErrorKind::Network
-                            | subscription::SubscriptionErrorKind::Dns
-                            | subscription::SubscriptionErrorKind::RateLimited
-                            | subscription::SubscriptionErrorKind::Server
-                    )
-                )
-            });
-        if transient_subscription_error {
-            self.subscription_state.subscription_refresh_retry_at = None;
-            self.subscription_state.subscription_refresh_backoff = SUBSCRIPTION_REFRESH_MIN_BACKOFF;
-        }
+        self.reset_transient_state_for_network_change();
         true
     }
 
@@ -2200,16 +1536,29 @@ impl App {
                 .proxy_runtime
                 .stable_reset_at
                 .is_some_and(|at| Instant::now() >= at)
+            && self.proxy_stable_for_reset()
         {
             self.proxy_runtime.restart_attempts = 0;
             self.proxy_runtime.stable_reset_at = None;
+            self.proxy_runtime.watchdog.on_stable();
         }
+        self.maybe_restart_metrics_task();
         if self.has_viewer() && self.ui_state.page == Page::Logs && self.ui_state.log_follow {
             self.ui_state.selected = self.log_count().saturating_sub(1);
         }
         if self.metrics_state.last_local_ips.elapsed() >= Duration::from_secs(30) {
-            self.metrics_state.local_ips = netinfo::local_addresses(false);
+            let previous = std::mem::take(&mut self.metrics_state.local_ips);
+            let current = netinfo::local_addresses(false);
+            let addresses_changed = previous != current;
+            self.metrics_state.local_ips = current;
             self.metrics_state.last_local_ips = Instant::now();
+            if addresses_changed {
+                self.logger.app(
+                    LogLevel::Info,
+                    "network change detected: local addresses changed; revalidating runtime state",
+                );
+                self.reset_transient_state_for_network_change();
+            }
             changed = true;
         }
         if self.proxy_runtime.proxy.is_some() && !self.metrics_state.proxy_ips_in_flight {
@@ -2223,6 +1572,7 @@ impl App {
             }
         }
         self.maybe_probe_health();
+        self.maybe_watchdog();
         self.maybe_apply_subscription_changes();
         self.refresh_suspect_subscription_if_due();
         if self.subscription_refresh_due() {

@@ -1,13 +1,15 @@
 #![allow(clippy::field_reassign_with_default)]
-use super::health::{http_probe_outcome, probe_failure_outcome};
+use super::health::{http_probe_outcome, probe_failure_outcome, probe_proxy_outcome};
 use super::selection_state::PendingSelection;
 use super::subscriptions::{
     subscription_apply_reason, PendingRefreshApply, SubscriptionApplyReason, SubscriptionDiff,
 };
 use super::ui_state::{ConfirmAction, PageCursor};
 use super::*;
+use crate::config::FALLBACK_TEST_URL;
 use crate::i18n::Lang;
 use crate::singbox::binary::InboxCandidate;
+use crate::singbox::supervisor::test_running_proxy;
 use crate::state::{KeywordField, SettingsField, SettingsItem};
 use crate::view::{BinaryStatus, View};
 use tempfile::TempDir;
@@ -3641,4 +3643,206 @@ async fn auto_candidates_react_to_node_and_keyword_changes() {
     app.config.keywords_include.clear();
     app.metrics_state.nodes.push(node("美国 03"));
     assert_eq!(app.auto_candidate_tags().len(), 3);
+}
+
+#[tokio::test]
+async fn watchdog_restart_runs_preflight_and_backs_off_after_three_trips() {
+    let (mut app, _dir) = test_app().await;
+    app.proxy_runtime.status = ProxyStatus::Running;
+    app.proxy_runtime.epoch = 1;
+    app.proxy_runtime.proxy = Some(test_running_proxy(1));
+
+    app.trigger_watchdog_restart("clash api unreachable", Instant::now());
+    assert!(app.proxy_runtime.restart_phase.in_progress());
+    assert_eq!(app.proxy_runtime.watchdog.trips_for_test(), 1);
+    assert!(app.proxy_runtime.watchdog.next_trip_at_for_test().is_none());
+    let log = app.logger.recent(1);
+    assert!(log[0].message.contains(
+        "proxy watchdog: clash api unreachable; restarting sing-box (restart #1, next wait 0s)"
+    ));
+
+    for trip in 2..=3u32 {
+        app.proxy_runtime.restart_phase = RestartPhase::Idle;
+        app.trigger_watchdog_restart("mixed port unreachable", Instant::now());
+        assert_eq!(app.proxy_runtime.watchdog.trips_for_test(), trip);
+    }
+    let log = app.logger.recent(1);
+    assert!(log[0].message.contains("restart #3, next wait 300s"));
+
+    app.proxy_runtime.restart_phase = RestartPhase::Idle;
+    app.trigger_watchdog_restart("clash api unreachable", Instant::now());
+    assert!(!app.proxy_runtime.restart_phase.in_progress());
+    assert_eq!(app.proxy_runtime.watchdog.trips_for_test(), 3);
+
+    let later = Instant::now() + Duration::from_secs(301);
+    app.trigger_watchdog_restart("clash api unreachable", later);
+    assert!(app.proxy_runtime.restart_phase.in_progress());
+    assert_eq!(app.proxy_runtime.watchdog.trips_for_test(), 4);
+    let log = app.logger.recent(1);
+    assert!(log[0].message.contains("restart #4, next wait 900s"));
+}
+
+#[tokio::test]
+async fn watchdog_port_probe_tracks_failures_after_grace_and_ignores_stale_epochs() {
+    let (mut app, _dir) = test_app().await;
+    app.proxy_runtime.status = ProxyStatus::Running;
+    app.proxy_runtime.epoch = 2;
+    app.proxy_runtime.watchdog.arm_grace(Instant::now());
+
+    app.on_watchdog_port_probe(2, false);
+    assert!(app
+        .proxy_runtime
+        .watchdog
+        .port_down_since_for_test()
+        .is_none());
+
+    app.proxy_runtime.watchdog.skip_grace_for_test();
+    app.on_watchdog_port_probe(2, false);
+    assert!(app
+        .proxy_runtime
+        .watchdog
+        .port_down_since_for_test()
+        .is_some());
+    app.on_watchdog_port_probe(1, true);
+    assert!(app
+        .proxy_runtime
+        .watchdog
+        .port_down_since_for_test()
+        .is_some());
+    app.on_watchdog_port_probe(2, true);
+    assert!(app
+        .proxy_runtime
+        .watchdog
+        .port_down_since_for_test()
+        .is_none());
+}
+
+#[tokio::test]
+async fn health_probe_reports_unavailable_when_the_local_listener_is_down() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let outcome = probe_proxy_outcome(
+        port,
+        None,
+        &["https://example.com/generate_204".to_string()],
+    )
+    .await;
+    assert_eq!(outcome, HealthOutcome::Unavailable);
+}
+
+#[tokio::test]
+async fn network_change_reset_clears_transient_backoff_but_keeps_switch_budget_pause() {
+    let (mut app, _dir) = test_app().await;
+    app.proxy_runtime.status = ProxyStatus::Failed;
+    app.proxy_runtime.restart_at = Some(Instant::now() + Duration::from_secs(3600));
+    app.health.pause_until = Some(Instant::now() + Duration::from_secs(300));
+    app.health.no_node_level = 2;
+    app.health.last_probe = Some(Instant::now());
+    let config = SubscriptionConfig {
+        id: "s1".to_string(),
+        name: "s1".to_string(),
+        url: "https://example.com/sub".to_string(),
+        enabled: true,
+    };
+    let mut runtime = empty_runtime(config);
+    runtime.error_kind = Some(subscription::SubscriptionErrorKind::Network);
+    app.subscription_state.subscriptions = vec![runtime];
+    app.subscription_state.subscription_refresh_retry_at =
+        Some(Instant::now() + Duration::from_secs(3600));
+    app.subscription_state.subscription_refresh_backoff = Duration::from_secs(3600);
+
+    app.reset_transient_state_for_network_change();
+
+    assert!(app.health.pause_until.is_none());
+    assert_eq!(app.health.no_node_level, 0);
+    assert!(app.health.fast_probe_pending);
+    assert!(app.health.last_probe.is_none());
+    assert!(app.health.last_connections_at.is_none());
+    assert!(app
+        .proxy_runtime
+        .restart_at
+        .is_some_and(|at| at <= Instant::now()));
+    assert!(app
+        .subscription_state
+        .subscription_refresh_retry_at
+        .is_none());
+    assert_eq!(
+        app.subscription_state.subscription_refresh_backoff,
+        SUBSCRIPTION_REFRESH_MIN_BACKOFF
+    );
+
+    app.health.switch_budget_paused = true;
+    app.health.pause_until = Some(Instant::now() + Duration::from_secs(600));
+    app.reset_transient_state_for_network_change();
+    assert!(app.health.switch_budget_paused);
+    assert!(app.health.pause_until.is_some());
+}
+
+#[tokio::test]
+async fn delay_sweep_panic_clears_the_testing_set() {
+    let (mut app, _dir) = test_app().await;
+    app.metrics_state.delay_sweep_running = true;
+    app.metrics_state.delay_testing.insert("n-1".to_string());
+    app.handle_event(AppEvent::BackgroundPanic {
+        task: BackgroundTask::DelaySweep,
+        message: "boom".to_string(),
+    })
+    .await;
+    assert!(!app.metrics_state.delay_sweep_running);
+    assert!(app.metrics_state.delay_testing.is_empty());
+}
+
+#[tokio::test]
+async fn metrics_task_restarts_after_it_stops_and_is_throttled() {
+    let (mut app, _dir) = test_app().await;
+    app.proxy_runtime.status = ProxyStatus::Running;
+    app.proxy_runtime.epoch = 1;
+    app.proxy_runtime.proxy = Some(test_running_proxy(9));
+
+    app.maybe_restart_metrics_task();
+    assert!(app.metrics_state.last_metrics_restart.is_some());
+    assert!(app.proxy_runtime.metrics_task.is_some());
+
+    app.proxy_runtime.metrics_task = None;
+    app.maybe_restart_metrics_task();
+    assert!(app.proxy_runtime.metrics_task.is_none());
+    let restarts = app
+        .logger
+        .recent(20)
+        .iter()
+        .filter(|line| {
+            line.message
+                .contains("metrics polling task stopped unexpectedly")
+        })
+        .count();
+    assert_eq!(restarts, 1);
+}
+
+#[tokio::test]
+async fn publish_view_skips_identical_frames() {
+    let (mut app, _dir) = test_app().await;
+    let (tx, _rx, mut view_rx) = crate::ipc::ClientTx::test_channel_with_view();
+    let (accept, accept_rx) = tokio::sync::oneshot::channel();
+    app.handle_event(AppEvent::ClientAttached {
+        id: 1,
+        viewer: true,
+        tx,
+        accept,
+    })
+    .await;
+    assert!(accept_rx.await.unwrap());
+    assert!(view_rx.has_changed().unwrap());
+    view_rx.borrow_and_update();
+
+    app.publish_view();
+    assert!(!view_rx.has_changed().unwrap());
+
+    app.ui_state.page = Page::Nodes;
+    app.publish_view();
+    assert!(view_rx.has_changed().unwrap());
+    {
+        let current = view_rx.borrow_and_update();
+        assert_eq!(current.as_ref().unwrap().page, Page::Nodes);
+    }
 }

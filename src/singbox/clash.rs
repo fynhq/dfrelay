@@ -11,7 +11,7 @@ use super::tags;
 
 pub const MAX_CONNECTION_ROWS: usize = 1000;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ConnectionInfo {
     pub id: String,
     pub host: String,
@@ -45,14 +45,14 @@ impl ConnectionInfo {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProxySelection {
     pub selected: Option<String>,
     pub auto_now: Option<String>,
     pub auto_delay: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MetricsSnapshot {
     pub upload_total: u64,
     pub download_total: u64,

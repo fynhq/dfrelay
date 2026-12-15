@@ -87,13 +87,13 @@ pub async fn fetch_subscription(
     url: &str,
     options: &FetchOptions,
 ) -> Result<FetchResult, FetchError> {
-    match fetch_direct(url, options).await {
+    match fetch_attempt(url, options, false).await {
         Ok(body) => Ok(FetchResult {
             body,
             via_proxy: false,
         }),
         Err(err) if err.allows_proxy_fallback() && options.proxy_fallback.is_some() => {
-            match fetch_via_proxy(url, options).await {
+            match fetch_attempt(url, options, true).await {
                 Ok(body) => Ok(FetchResult {
                     body,
                     via_proxy: true,
@@ -105,7 +105,11 @@ pub async fn fetch_subscription(
     }
 }
 
-async fn fetch_direct(url: &str, options: &FetchOptions) -> Result<String, FetchError> {
+async fn fetch_attempt(
+    url: &str,
+    options: &FetchOptions,
+    via_proxy: bool,
+) -> Result<String, FetchError> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err(FetchError::InvalidUrl);
     }
@@ -133,7 +137,7 @@ async fn fetch_direct(url: &str, options: &FetchOptions) -> Result<String, Fetch
         if hop > 0 && addrs.iter().any(|addr| is_blocked_target(&addr.ip())) {
             return Err(FetchError::BlockedRedirect);
         }
-        let response = fetch_hop(&current, options, host, &addrs, false).await?;
+        let response = fetch_hop(&current, options, host, &addrs, via_proxy).await?;
         if response.status().is_redirection() {
             let retry_after_secs = retry_after_secs(response.headers());
             if hop == MAX_REDIRECTS {
@@ -152,64 +156,6 @@ async fn fetch_direct(url: &str, options: &FetchOptions) -> Result<String, Fetch
                 .join(location.to_str().map_err(|_| FetchError::InvalidUrl)?)
                 .map_err(|_| FetchError::InvalidUrl)?;
             current = target;
-            continue;
-        }
-        let status = response.status();
-        if !status.is_success() {
-            return Err(FetchError::Http {
-                status: status.as_u16(),
-                retry_after_secs: retry_after_secs(response.headers()),
-            });
-        }
-        return read_body(response, options).await;
-    }
-    Err(FetchError::InvalidUrl)
-}
-
-async fn fetch_via_proxy(url: &str, options: &FetchOptions) -> Result<String, FetchError> {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err(FetchError::InvalidUrl);
-    }
-    let mut current = url::Url::parse(url).map_err(|_| FetchError::InvalidUrl)?;
-    let initial_https = current.scheme() == "https";
-    for hop in 0..=MAX_REDIRECTS {
-        if !redirect_scheme_allowed(initial_https, current.scheme()) {
-            return if initial_https && current.scheme() == "http" {
-                Err(FetchError::InsecureRedirect)
-            } else {
-                Err(FetchError::InvalidUrl)
-            };
-        }
-        let host = current.host().ok_or(FetchError::InvalidUrl)?;
-        let port = current
-            .port_or_known_default()
-            .ok_or(FetchError::InvalidUrl)?;
-        let addrs = match &host {
-            Host::Ipv4(ip) => vec![SocketAddr::new(IpAddr::V4(*ip), port)],
-            Host::Ipv6(ip) => vec![SocketAddr::new(IpAddr::V6(*ip), port)],
-            Host::Domain(domain) => resolve_host(domain, port).await?,
-        };
-        if hop > 0 && addrs.iter().any(|addr| is_blocked_target(&addr.ip())) {
-            return Err(FetchError::BlockedRedirect);
-        }
-        let response = fetch_hop(&current, options, host, &addrs, true).await?;
-        if response.status().is_redirection() {
-            let retry_after_secs = retry_after_secs(response.headers());
-            if hop == MAX_REDIRECTS {
-                return Err(FetchError::Http {
-                    status: response.status().as_u16(),
-                    retry_after_secs,
-                });
-            }
-            let Some(location) = response.headers().get(reqwest::header::LOCATION) else {
-                return Err(FetchError::Http {
-                    status: response.status().as_u16(),
-                    retry_after_secs,
-                });
-            };
-            current = current
-                .join(location.to_str().map_err(|_| FetchError::InvalidUrl)?)
-                .map_err(|_| FetchError::InvalidUrl)?;
             continue;
         }
         let status = response.status();

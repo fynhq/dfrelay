@@ -233,6 +233,17 @@ impl ClientTx {
         let (view, _) = watch::channel(None);
         (Self { control, view }, rx)
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_channel_with_view() -> (
+        Self,
+        mpsc::UnboundedReceiver<ServerMsg>,
+        watch::Receiver<Option<Arc<View>>>,
+    ) {
+        let (control, rx) = mpsc::unbounded_channel();
+        let (view, view_rx) = watch::channel(None);
+        (Self { control, view }, rx, view_rx)
+    }
 }
 
 pub fn spawn_listener(

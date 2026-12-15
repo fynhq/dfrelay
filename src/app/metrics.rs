@@ -1,12 +1,38 @@
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
+async fn process_connections_result(
+    result: Result<ConnectionsSnapshot, ClashError>,
+    epoch: u64,
+    tx: &Sender<AppEvent>,
+    viewer_active: &AtomicBool,
+    last_connection_error: &mut Option<String>,
+    clash_api_label: &str,
+    interval: &mut Duration,
+) -> bool {
+    match result {
+        Ok(snapshot) => {
+            *last_connection_error = None;
+            if snapshot.total_connections == 0 && !viewer_active.load(Ordering::Relaxed) {
+                *interval = IDLE_METRICS_INTERVAL;
+            }
+            tx.send(AppEvent::Connections { epoch, snapshot })
+                .await
+                .is_ok()
+        }
+        Err(err) => {
+            report_clash_error(tx, clash_api_label, last_connection_error, err).await;
+            true
+        }
+    }
+}
+
 impl App {
-    pub(super) fn start_metrics(&mut self, epoch: u64, port: u16, secret: String) {
+    pub(super) fn start_metrics(&mut self, epoch: u64, client: ClashClient) {
         if let Some(task) = self.proxy_runtime.metrics_task.take() {
             task.abort();
         }
         let tx = self.events_tx.clone();
-        let client = ClashClient::new(port, secret);
         self.logger.app(
             LogLevel::Info,
             format!("{}: {}", self.text().msg_clash_api, client.base_url()),
@@ -28,31 +54,18 @@ impl App {
                     if proxies_due {
                         let (connections, proxies) =
                             tokio::join!(client.connections(), client.proxies());
-                        match connections {
-                            Ok(snapshot) => {
-                                last_connection_error = None;
-                                if snapshot.total_connections == 0
-                                    && !viewer_active.load(Ordering::Relaxed)
-                                {
-                                    interval = IDLE_METRICS_INTERVAL;
-                                }
-                                if tx
-                                    .send(AppEvent::Connections { epoch, snapshot })
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Err(err) => {
-                                report_clash_error(
-                                    &tx,
-                                    clash_api_label,
-                                    &mut last_connection_error,
-                                    err,
-                                )
-                                .await;
-                            }
+                        if !process_connections_result(
+                            connections,
+                            epoch,
+                            &tx,
+                            &viewer_active,
+                            &mut last_connection_error,
+                            clash_api_label,
+                            &mut interval,
+                        )
+                        .await
+                        {
+                            break;
                         }
                         match proxies {
                             Ok(snapshot) => {
@@ -76,33 +89,18 @@ impl App {
                             }
                         }
                         next_proxies = Instant::now() + PROXIES_REFRESH_INTERVAL;
-                    } else {
-                        match client.connections().await {
-                            Ok(snapshot) => {
-                                last_connection_error = None;
-                                if snapshot.total_connections == 0
-                                    && !viewer_active.load(Ordering::Relaxed)
-                                {
-                                    interval = IDLE_METRICS_INTERVAL;
-                                }
-                                if tx
-                                    .send(AppEvent::Connections { epoch, snapshot })
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Err(err) => {
-                                report_clash_error(
-                                    &tx,
-                                    clash_api_label,
-                                    &mut last_connection_error,
-                                    err,
-                                )
-                                .await;
-                            }
-                        }
+                    } else if !process_connections_result(
+                        client.connections().await,
+                        epoch,
+                        &tx,
+                        &viewer_active,
+                        &mut last_connection_error,
+                        clash_api_label,
+                        &mut interval,
+                    )
+                    .await
+                    {
+                        break;
                     }
                     tokio::select! {
                         _ = tokio::time::sleep(interval) => {}
@@ -111,6 +109,38 @@ impl App {
                 }
             },
         ));
+    }
+
+    pub(super) fn maybe_restart_metrics_task(&mut self) {
+        if self.proxy_runtime.status != ProxyStatus::Running {
+            return;
+        }
+        let (epoch, client) = match self.proxy_runtime.proxy.as_ref() {
+            Some(proxy) => (self.proxy_runtime.epoch, proxy.clash_client.clone()),
+            None => return,
+        };
+        let stopped = self
+            .proxy_runtime
+            .metrics_task
+            .as_ref()
+            .is_none_or(|task| task.is_finished());
+        if !stopped {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .metrics_state
+            .last_metrics_restart
+            .is_some_and(|at| now.duration_since(at) < METRICS_RESTART_MIN_INTERVAL)
+        {
+            return;
+        }
+        self.metrics_state.last_metrics_restart = Some(now);
+        self.logger.app(
+            LogLevel::Warn,
+            "metrics polling task stopped unexpectedly; restarting",
+        );
+        self.start_metrics(epoch, client);
     }
 
     pub(super) fn refresh_proxy_ips(&mut self) {
@@ -171,7 +201,7 @@ impl App {
             self.ui_state.last_error = Some(self.text().msg_proxy_not_running.to_string());
             return;
         };
-        let client = ClashClient::new(proxy.clash.port, proxy.clash.secret.clone());
+        let client = proxy.clash_client.clone();
         let tag = node.tag.clone();
         if !self.metrics_state.delay_testing.insert(tag.clone()) {
             return;
@@ -243,7 +273,7 @@ impl App {
         if tags.is_empty() {
             return;
         }
-        let client = ClashClient::new(proxy.clash.port, proxy.clash.secret.clone());
+        let client = proxy.clash_client.clone();
         let test_url = self.config.test_url.clone();
         let tx = self.events_tx.clone();
         let epoch = self.proxy_runtime.epoch;
@@ -313,5 +343,65 @@ impl App {
         self.metrics_state.last_delay_sweep = None;
         self.subscription_state.pending_refresh_apply = None;
         self.reset_health_state();
+    }
+
+    pub(super) fn handle_connections(&mut self, epoch: u64, snapshot: ConnectionsSnapshot) {
+        if epoch != self.proxy_runtime.epoch {
+            return;
+        }
+        let now = Instant::now();
+        if let Some((up, down, at)) = self.metrics_state.last_totals {
+            let seconds = now.duration_since(at).as_secs_f64();
+            if seconds >= 0.2 {
+                self.metrics_state.up_speed =
+                    snapshot.upload_total.saturating_sub(up) as f64 / seconds;
+                self.metrics_state.down_speed =
+                    snapshot.download_total.saturating_sub(down) as f64 / seconds;
+            }
+        }
+        self.metrics_state.last_totals =
+            Some((snapshot.upload_total, snapshot.download_total, now));
+        self.health.last_connections_at = Some(now);
+        let connection_ids = snapshot
+            .connections
+            .iter()
+            .take(MAX_HEALTH_CONNECTION_IDS)
+            .map(|connection| connection_id_hash(&connection.id));
+        let new_connection = connection_ids
+            .clone()
+            .any(|id| !self.health.connection_ids.contains(&id));
+        self.health.connection_ids.clear();
+        self.health.connection_ids.extend(connection_ids);
+        // Probes and proxy-IP lookups create their own connections through the
+        // proxy; ignoring them while in flight avoids a self-triggered probe loop.
+        if new_connection && !self.metrics_state.proxy_ips_in_flight && !self.health.probe_in_flight
+        {
+            self.health.last_activity = Some(now);
+            self.health.fast_probe_pending = true;
+        }
+        self.metrics_state.metrics.upload_total = snapshot.upload_total;
+        self.metrics_state.metrics.download_total = snapshot.download_total;
+        self.metrics_state.metrics.connections = snapshot.connections;
+        self.metrics_state.metrics.total_connections = snapshot.total_connections;
+        self.reindex_connection_selection();
+        if snapshot.total_connections == 0 {
+            self.metrics_state.idle_since.get_or_insert(now);
+        } else {
+            self.metrics_state.idle_since = None;
+        }
+    }
+
+    pub(super) fn handle_proxies(&mut self, epoch: u64, snapshot: ProxiesSnapshot) {
+        if epoch != self.proxy_runtime.epoch {
+            return;
+        }
+        let now = Instant::now();
+        self.health.last_proxies_at = Some(now);
+        self.metrics_state.metrics.selection = snapshot.selection;
+        for (tag, delay) in snapshot.node_delays {
+            self.metrics_state.node_delays.insert(tag, delay);
+        }
+        self.observe_selection_change(now);
+        self.sort_nodes_if_visible();
     }
 }

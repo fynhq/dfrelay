@@ -80,6 +80,80 @@ impl RestartPhase {
     }
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct WatchdogState {
+    api_stale_since: Option<Instant>,
+    port_down_since: Option<Instant>,
+    port_probe_in_flight: bool,
+    last_port_probe: Option<Instant>,
+    grace_until: Option<Instant>,
+    trips: u32,
+    last_trip_at: Option<Instant>,
+    next_trip_at: Option<Instant>,
+}
+
+impl WatchdogState {
+    fn reset_timers(&mut self) {
+        self.api_stale_since = None;
+        self.port_down_since = None;
+        self.port_probe_in_flight = false;
+        self.last_port_probe = None;
+    }
+
+    pub(super) fn on_started(&mut self, now: Instant) {
+        self.reset_timers();
+        self.grace_until = Some(now + WATCHDOG_STARTUP_GRACE);
+    }
+
+    pub(super) fn arm_grace(&mut self, now: Instant) {
+        self.reset_timers();
+        self.grace_until = Some(now + WATCHDOG_RESET_GRACE);
+    }
+
+    pub(super) fn on_stable(&mut self) {
+        self.trips = 0;
+        self.last_trip_at = None;
+        self.next_trip_at = None;
+    }
+
+    pub(super) fn clear_probe_in_flight(&mut self) {
+        self.port_probe_in_flight = false;
+    }
+
+    fn in_grace(&self, now: Instant) -> bool {
+        self.grace_until.is_some_and(|until| now < until)
+    }
+
+    #[cfg(test)]
+    pub(super) fn port_down_since_for_test(&self) -> Option<Instant> {
+        self.port_down_since
+    }
+
+    #[cfg(test)]
+    pub(super) fn trips_for_test(&self) -> u32 {
+        self.trips
+    }
+
+    #[cfg(test)]
+    pub(super) fn next_trip_at_for_test(&self) -> Option<Instant> {
+        self.next_trip_at
+    }
+
+    #[cfg(test)]
+    pub(super) fn skip_grace_for_test(&mut self) {
+        self.grace_until = None;
+    }
+}
+
+pub(super) fn watchdog_retry_delay(completed_restarts: u32) -> Duration {
+    if completed_restarts < WATCHDOG_IMMEDIATE_TRIPS {
+        return Duration::ZERO;
+    }
+    let index = (completed_restarts - WATCHDOG_IMMEDIATE_TRIPS) as usize;
+    let seconds = DEGRADED_RESTART_DELAYS[index.min(DEGRADED_RESTART_DELAYS.len() - 1)];
+    Duration::from_secs(seconds)
+}
+
 pub(crate) struct ProxyRuntime {
     pub(crate) status: ProxyStatus,
     pub(crate) proxy: Option<RunningProxy>,
@@ -98,6 +172,7 @@ pub(crate) struct ProxyRuntime {
     pub(crate) active_plan_verified: bool,
     pub(crate) last_canary_at: Option<Instant>,
     pub(crate) epoch: u64,
+    pub(crate) watchdog: WatchdogState,
 }
 
 impl Default for ProxyRuntime {
@@ -120,6 +195,7 @@ impl Default for ProxyRuntime {
             active_plan_verified: false,
             last_canary_at: None,
             epoch: 0,
+            watchdog: WatchdogState::default(),
         }
     }
 }
@@ -584,6 +660,129 @@ impl App {
         self.stop_proxy_inner(None);
     }
 
+    pub(super) fn proxy_stable_for_reset(&self) -> bool {
+        let watchdog = &self.proxy_runtime.watchdog;
+        self.metrics_api_fresh()
+            && watchdog.api_stale_since.is_none()
+            && watchdog.port_down_since.is_none()
+    }
+
+    pub(super) fn maybe_watchdog(&mut self) {
+        if self.proxy_runtime.status != ProxyStatus::Running
+            || self.proxy_runtime.restart_phase.in_progress()
+            || self.setup_busy()
+        {
+            return;
+        }
+        let port = match self.proxy_runtime.proxy.as_ref() {
+            Some(proxy) => proxy.port,
+            None => return,
+        };
+        let now = Instant::now();
+        if self.proxy_runtime.watchdog.in_grace(now) {
+            return;
+        }
+        let epoch = self.proxy_runtime.epoch;
+
+        if self.metrics_api_fresh() {
+            self.proxy_runtime.watchdog.api_stale_since = None;
+        } else {
+            self.proxy_runtime
+                .watchdog
+                .api_stale_since
+                .get_or_insert(now);
+        }
+
+        let probe_due = !self.proxy_runtime.watchdog.port_probe_in_flight
+            && self
+                .proxy_runtime
+                .watchdog
+                .last_port_probe
+                .is_none_or(|at| now.duration_since(at) >= WATCHDOG_PORT_PROBE_INTERVAL);
+        if probe_due {
+            self.proxy_runtime.watchdog.port_probe_in_flight = true;
+            self.proxy_runtime.watchdog.last_port_probe = Some(now);
+            let tx = self.events_tx.clone();
+            self.spawn_guarded(BackgroundTask::WatchdogProbe, async move {
+                let ok = tokio::time::timeout(
+                    WATCHDOG_PORT_PROBE_TIMEOUT,
+                    tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)),
+                )
+                .await
+                .is_ok_and(|result| result.is_ok());
+                let _ = tx.send(AppEvent::WatchdogPortProbe { epoch, ok }).await;
+            });
+        }
+
+        let api_stale = self
+            .proxy_runtime
+            .watchdog
+            .api_stale_since
+            .is_some_and(|since| now.duration_since(since) >= WATCHDOG_API_STALE);
+        let port_down = self
+            .proxy_runtime
+            .watchdog
+            .port_down_since
+            .is_some_and(|since| now.duration_since(since) >= WATCHDOG_PORT_DOWN);
+        if api_stale || port_down {
+            let reason = if api_stale {
+                "clash api unreachable"
+            } else {
+                "mixed port unreachable"
+            };
+            self.trigger_watchdog_restart(reason, now);
+        }
+    }
+
+    pub(super) fn on_watchdog_port_probe(&mut self, epoch: u64, ok: bool) {
+        if epoch != self.proxy_runtime.epoch {
+            return;
+        }
+        let now = Instant::now();
+        let watchdog = &mut self.proxy_runtime.watchdog;
+        watchdog.port_probe_in_flight = false;
+        if watchdog.in_grace(now) {
+            return;
+        }
+        if ok {
+            watchdog.port_down_since = None;
+        } else {
+            watchdog.port_down_since.get_or_insert(now);
+        }
+    }
+
+    pub(super) fn trigger_watchdog_restart(&mut self, reason: &'static str, now: Instant) {
+        {
+            let watchdog = &mut self.proxy_runtime.watchdog;
+            if watchdog.next_trip_at.is_some_and(|at| now < at) {
+                return;
+            }
+            if watchdog
+                .last_trip_at
+                .is_some_and(|at| now.duration_since(at) >= WATCHDOG_STABLE_WINDOW)
+            {
+                watchdog.on_stable();
+            }
+        }
+        if !self.begin_restart() {
+            return;
+        }
+        let watchdog = &mut self.proxy_runtime.watchdog;
+        watchdog.reset_timers();
+        watchdog.trips = watchdog.trips.saturating_add(1);
+        watchdog.last_trip_at = Some(now);
+        let delay = watchdog_retry_delay(watchdog.trips);
+        watchdog.next_trip_at = (!delay.is_zero()).then(|| now + delay);
+        let trips = watchdog.trips;
+        self.logger.app(
+            LogLevel::Warn,
+            format!(
+                "proxy watchdog: {reason}; restarting sing-box (restart #{trips}, next wait {}s)",
+                delay.as_secs()
+            ),
+        );
+    }
+
     fn stop_proxy_with_plan(&mut self, plan: StartPlan) {
         self.stop_proxy_inner(Some(plan));
     }
@@ -595,6 +794,7 @@ impl App {
         self.proxy_runtime.restart_at = None;
         self.proxy_runtime.restart_attempts = 0;
         self.proxy_runtime.stable_reset_at = None;
+        self.proxy_runtime.watchdog.reset_timers();
         self.reset_metrics();
         let epoch = self.invalidate_proxy_generations();
         self.proxy_runtime.restart_phase = match restart_plan {
@@ -617,5 +817,206 @@ impl App {
         } else {
             self.proxy_runtime.status = ProxyStatus::Stopped;
         }
+    }
+
+    pub(super) fn handle_proxy_started(
+        &mut self,
+        epoch: u64,
+        plan: Box<StartPlan>,
+        result: Result<RunningProxy, String>,
+    ) {
+        if epoch != self.proxy_runtime.epoch {
+            return;
+        }
+        self.proxy_runtime.start_task = None;
+        match result {
+            Ok(proxy) => {
+                let clash_client = proxy.clash_client.clone();
+                let ipv6 = proxy.ipv6;
+                let egress_verified = proxy.egress_verified;
+                self.startup_lkg_active = false;
+                self.proxy_runtime.proxy = Some(proxy);
+                self.proxy_runtime.status = ProxyStatus::Running;
+                self.proxy_runtime.restart_phase = RestartPhase::Idle;
+                self.selection_state.pending_auto_start = false;
+                self.proxy_runtime.started_at = Some(Instant::now());
+                self.proxy_runtime.restart_at = None;
+                self.proxy_runtime.stable_reset_at = Some(Instant::now() + Duration::from_secs(60));
+                self.proxy_runtime.active_plan_verified = egress_verified;
+                self.proxy_runtime.last_canary_at = egress_verified.then(Instant::now);
+                if egress_verified {
+                    self.commit_last_good(&plan);
+                }
+                self.proxy_runtime.last_running_plan = Some(*plan);
+                self.proxy_runtime.restart_fallback_plan = None;
+                self.metrics_state.last_totals = None;
+                self.metrics_state.up_speed = 0.0;
+                self.metrics_state.down_speed = 0.0;
+                self.ui_state.last_error = None;
+                self.reset_health_state();
+                self.proxy_runtime.watchdog.on_started(Instant::now());
+                self.metrics_state.proxy_ip_backoff_secs = 5;
+                self.metrics_state.proxy_ip_failures = 0;
+                self.start_metrics(epoch, clash_client);
+                self.apply_pending_selection();
+                self.reconcile_subscription_apply_after_start();
+                self.refresh_proxy_ips();
+                if self.ui_state.page == Page::Nodes {
+                    self.maybe_test_node_delays(false);
+                }
+                let message = if self.config.enable_ipv6 && !ipv6 {
+                    format!(
+                        "{} · {}",
+                        self.text().msg_singbox_started,
+                        self.text().msg_ipv6_fallback
+                    )
+                } else {
+                    self.text().msg_singbox_started.to_string()
+                };
+                self.notify(message);
+                self.ack_pending_start(true, "proxy started");
+                self.logger.app(
+                    LogLevel::Info,
+                    format!("sing-box running (pid {})", self.proxy_pid()),
+                );
+            }
+            Err(err) => {
+                self.logger
+                    .app(LogLevel::Error, format!("sing-box start failed: {err}"));
+                let fallback = self.proxy_runtime.restart_fallback_plan.take();
+                if let Some(fallback) = fallback.filter(|fallback| fallback != plan.as_ref()) {
+                    if self.subscription_state.pending_refresh_apply.is_some() {
+                        self.subscription_state.apply_retry_at =
+                            Some(Instant::now() + SUBSCRIPTION_APPLY_FAILURE_COOLDOWN);
+                    }
+                    self.proxy_runtime.status = ProxyStatus::Failed;
+                    self.proxy_runtime.restart_phase = RestartPhase::Starting;
+                    self.logger.app(
+                        LogLevel::Warn,
+                        "new configuration failed to start; restoring the previous node set with current settings",
+                    );
+                    match self.start_proxy_with_plan(fallback, None) {
+                        Ok(()) => return,
+                        Err(fallback_err) => {
+                            self.logger.app(
+                                LogLevel::Error,
+                                format!("previous runtime plan also failed: {fallback_err}"),
+                            );
+                        }
+                    }
+                }
+                if self.promote_latest_cache_after_lkg_failure() {
+                    self.logger.app(
+                        LogLevel::Warn,
+                        "last-known-good failed to start; retrying with the latest fetched nodes",
+                    );
+                }
+                self.proxy_runtime.status = ProxyStatus::Failed;
+                self.proxy_runtime.active_plan_verified = false;
+                self.proxy_runtime.last_canary_at = None;
+                self.proxy_runtime.restart_phase = RestartPhase::Idle;
+                self.selection_state.pending_auto_start = false;
+                self.proxy_runtime.topology.clear();
+                self.proxy_runtime.stable_reset_at = None;
+                self.ui_state.last_error = Some(err);
+                let detail = self.ui_state.last_error.clone().unwrap_or_default();
+                self.ack_pending_start(false, format!("proxy start failed: {detail}"));
+                self.schedule_restart();
+            }
+        }
+    }
+
+    pub(super) fn handle_proxy_stopped(&mut self, epoch: u64) {
+        if epoch != self.proxy_runtime.epoch {
+            return;
+        }
+        self.proxy_runtime.stop_task = None;
+        self.proxy_runtime.status = ProxyStatus::Stopped;
+        self.proxy_runtime.active_plan_verified = false;
+        self.proxy_runtime.last_canary_at = None;
+        self.selection_state.pending_auto_start = false;
+        self.proxy_runtime.topology.clear();
+        self.proxy_runtime.started_at = None;
+        self.proxy_runtime.restart_attempts = 0;
+        self.proxy_runtime.restart_at = None;
+        self.proxy_runtime.stable_reset_at = None;
+        if self.ui_state.confirm == ConfirmAction::Restart {
+            self.ui_state.confirm = ConfirmAction::None;
+        }
+        self.reset_metrics();
+        let restart_plan = match std::mem::take(&mut self.proxy_runtime.restart_phase) {
+            RestartPhase::Stopping { plan } => Some(*plan),
+            _ => None,
+        };
+        if restart_plan.is_some() {
+            self.proxy_runtime.restart_phase = RestartPhase::Starting;
+        }
+        if let Some(plan) = restart_plan {
+            let fallback = self.safe_fallback_plan(&plan);
+            if let Err(err) = self.start_proxy_with_plan(plan, fallback.clone()) {
+                self.logger.app(
+                    LogLevel::Error,
+                    format!("restart plan failed validation: {err}"),
+                );
+                if let Some(fallback) = fallback {
+                    if self.start_proxy_with_plan(fallback, None).is_ok() {
+                        return;
+                    }
+                }
+                self.proxy_runtime.restart_phase = RestartPhase::Idle;
+                self.ui_state.last_error = Some(err);
+                self.schedule_restart();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watchdog_retry_delay_is_immediate_then_backs_off() {
+        assert_eq!(watchdog_retry_delay(0), Duration::ZERO);
+        assert_eq!(watchdog_retry_delay(1), Duration::ZERO);
+        assert_eq!(watchdog_retry_delay(2), Duration::ZERO);
+        assert_eq!(watchdog_retry_delay(3), Duration::from_secs(300));
+        assert_eq!(watchdog_retry_delay(4), Duration::from_secs(900));
+        assert_eq!(watchdog_retry_delay(5), Duration::from_secs(1800));
+        assert_eq!(watchdog_retry_delay(6), Duration::from_secs(3600));
+        assert_eq!(watchdog_retry_delay(50), Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn watchdog_grace_skips_checks_and_resets_timers() {
+        let mut watchdog = WatchdogState::default();
+        let now = Instant::now();
+        watchdog.on_started(now);
+        assert!(watchdog.in_grace(now));
+        assert!(watchdog.in_grace(now + WATCHDOG_STARTUP_GRACE - Duration::from_millis(1)));
+        assert!(!watchdog.in_grace(now + WATCHDOG_STARTUP_GRACE));
+        watchdog.api_stale_since = Some(now);
+        watchdog.port_down_since = Some(now);
+        watchdog.port_probe_in_flight = true;
+        watchdog.arm_grace(now);
+        assert!(watchdog.api_stale_since.is_none());
+        assert!(watchdog.port_down_since.is_none());
+        assert!(!watchdog.port_probe_in_flight);
+        assert!(watchdog.in_grace(now + WATCHDOG_RESET_GRACE - Duration::from_millis(1)));
+        assert!(!watchdog.in_grace(now + WATCHDOG_RESET_GRACE));
+    }
+
+    #[test]
+    fn watchdog_stable_reset_clears_trip_history() {
+        let mut watchdog = WatchdogState {
+            trips: 4,
+            last_trip_at: Some(Instant::now()),
+            next_trip_at: Some(Instant::now() + Duration::from_secs(900)),
+            ..WatchdogState::default()
+        };
+        watchdog.on_stable();
+        assert_eq!(watchdog.trips, 0);
+        assert!(watchdog.last_trip_at.is_none());
+        assert!(watchdog.next_trip_at.is_none());
     }
 }
