@@ -98,7 +98,6 @@ const SUBSCRIPTION_APPLY_FAILURE_COOLDOWN: Duration = Duration::from_secs(60 * 6
 const SUSPECT_SHRINK_DIVISOR: usize = 5;
 const SUSPECT_UNSUPPORTED_PERCENT: usize = 50;
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
-const PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
 const IDLE_METRICS_INTERVAL: Duration = Duration::from_secs(3);
 const PROXIES_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const METRICS_RESTART_MIN_INTERVAL: Duration = Duration::from_secs(5);
@@ -377,7 +376,7 @@ pub enum AppEvent {
     UpdateCheckDone(Result<String, String>),
     RollbackDone(Result<BinaryMetadata, String>),
     Info(String),
-    Error(String),
+    ErrorNotice(String),
     ClientAttached {
         id: u64,
         viewer: bool,
@@ -418,6 +417,8 @@ pub struct App {
     pub should_quit: bool,
     daemon_started_at: Instant,
     last_wall_tick: jiff::Timestamp,
+    last_metrics_stale: bool,
+    last_log_generation: u64,
     health: HealthState,
     last_good: LastGoodState,
     startup_lkg_active: bool,
@@ -541,6 +542,7 @@ impl App {
         let binary_installed = locator.is_some();
         let mut binary_version = None;
         let mut binary_verified = None;
+        let mut binary_sha256 = None;
         if locator.is_none() {
             setup.candidates = binary_manager.scan_inbox().unwrap_or_default();
         } else if let Some(binary) = locator.as_ref() {
@@ -550,7 +552,10 @@ impl App {
                 .await
                 .ok()
                 .or_else(|| metadata.as_ref().map(|metadata| metadata.version.clone()));
-            binary_verified = metadata.map(|metadata| metadata.verified);
+            binary_verified = metadata.as_ref().map(|metadata| metadata.verified);
+            binary_sha256 = metadata
+                .as_ref()
+                .and_then(|metadata| metadata.sha256.clone());
         }
         let overlay = if locator.is_none() {
             Some(Overlay::Setup { selected: 0 })
@@ -624,6 +629,7 @@ impl App {
             binary_state: BinaryState {
                 binary_version,
                 binary_verified,
+                binary_sha256,
                 binary_installed,
                 setup,
                 ..BinaryState::default()
@@ -633,6 +639,8 @@ impl App {
             should_quit: false,
             daemon_started_at: Instant::now(),
             last_wall_tick: jiff::Timestamp::now(),
+            last_metrics_stale: false,
+            last_log_generation: 0,
             health: HealthState::default(),
             startup_lkg_active: last_good_state.loaded,
             last_good: last_good_state,
@@ -674,8 +682,6 @@ impl App {
         spawn_signal_handler(self.events_tx.clone());
         let _ = self.events_tx.send(AppEvent::AutoStart).await;
         let mut ticker = tokio::time::interval(Duration::from_millis(250));
-        let now = Instant::now();
-        let mut last_publish = now.checked_sub(PUBLISH_INTERVAL).unwrap_or(now);
         let loop_result = crate::guard::CatchUnwind::new(async {
             loop {
                 let queued = self.events_rx.len();
@@ -701,9 +707,8 @@ impl App {
                         publish = self.on_tick().await;
                     }
                 }
-                if publish || last_publish.elapsed() >= PUBLISH_INTERVAL {
+                if publish {
                     self.publish_view();
-                    last_publish = Instant::now();
                 }
                 if self.should_quit {
                     break;
@@ -726,7 +731,7 @@ impl App {
             task.abort();
         }
         if let Some(mut task) = self.proxy_runtime.start_task.take() {
-            if tokio::time::timeout(Duration::from_secs(25), &mut task)
+            if tokio::time::timeout(Duration::from_secs(3), &mut task)
                 .await
                 .is_err()
             {
@@ -764,7 +769,7 @@ impl App {
             }
         }
         if let Some(mut task) = self.proxy_runtime.stop_task.take() {
-            if tokio::time::timeout(Duration::from_secs(10), &mut task)
+            if tokio::time::timeout(Duration::from_secs(6), &mut task)
                 .await
                 .is_err()
             {
@@ -963,8 +968,8 @@ impl App {
                 self.notify(message.clone());
                 self.logger.app(LogLevel::Info, message);
             }
-            AppEvent::Error(message) => {
-                self.ui_state.last_error = Some(message.clone());
+            AppEvent::ErrorNotice(message) => {
+                self.notify(message.clone());
                 self.logger.app(LogLevel::Error, message);
             }
             AppEvent::ClientAttached {
@@ -1391,8 +1396,10 @@ impl App {
     fn apply_binary_metadata(&mut self, metadata: &BinaryMetadata) {
         self.binary_state.binary_version = Some(metadata.version.clone());
         self.binary_state.binary_verified = Some(metadata.verified);
+        self.binary_state.binary_sha256 = metadata.sha256.clone();
         self.binary_state.binary_installed = true;
         self.binary_state.setup.message = None;
+        self.ui_state.last_error = None;
         self.refresh_previous_binary_state();
     }
 
@@ -1543,8 +1550,26 @@ impl App {
             self.proxy_runtime.watchdog.on_stable();
         }
         self.maybe_restart_metrics_task();
+        let log_generation = self.logger.generation();
+        if log_generation != self.last_log_generation {
+            self.last_log_generation = log_generation;
+            if self.has_viewer() && self.ui_state.page == Page::Logs {
+                changed = true;
+            }
+        }
         if self.has_viewer() && self.ui_state.page == Page::Logs && self.ui_state.log_follow {
-            self.ui_state.selected = self.log_count().saturating_sub(1);
+            let selected = self.log_count().saturating_sub(1);
+            if self.ui_state.selected != selected {
+                self.ui_state.selected = selected;
+                changed = true;
+            }
+        }
+        let metrics_stale = self.proxy_runtime.status == ProxyStatus::Running
+            && self.proxy_runtime.proxy.is_some()
+            && !self.metrics_api_fresh();
+        if metrics_stale != self.last_metrics_stale {
+            self.last_metrics_stale = metrics_stale;
+            changed = true;
         }
         if self.metrics_state.last_local_ips.elapsed() >= Duration::from_secs(30) {
             let previous = std::mem::take(&mut self.metrics_state.local_ips);
@@ -1593,6 +1618,10 @@ impl App {
                 self.schedule_restart();
             }
             changed = true;
+        }
+        if self.selection_state.pending_auto_start || !self.selection_state.pending_start.is_empty()
+        {
+            self.retry_pending_start();
         }
         self.logger.flush_async();
         changed
@@ -1655,19 +1684,6 @@ impl App {
             .as_ref()
             .map(|proxy| proxy.pid)
             .unwrap_or(0)
-    }
-
-    pub fn uptime(&self) -> String {
-        let Some(started) = self.proxy_runtime.started_at else {
-            return self.text().common_none.to_string();
-        };
-        let seconds = started.elapsed().as_secs();
-        format!(
-            "{:02}:{:02}:{:02}",
-            seconds / 3600,
-            (seconds / 60) % 60,
-            seconds % 60
-        )
     }
 
     pub fn listen_addresses(&self) -> String {

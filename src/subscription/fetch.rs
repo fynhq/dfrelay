@@ -62,6 +62,8 @@ pub enum FetchError {
     InsecureRedirect,
     #[error("request failed: {0}")]
     Request(#[from] reqwest::Error),
+    #[error("direct request failed ({direct}); retry via local proxy failed ({proxy})")]
+    Fallback { direct: String, proxy: String },
 }
 
 impl FetchError {
@@ -98,7 +100,10 @@ pub async fn fetch_subscription(
                     body,
                     via_proxy: true,
                 }),
-                Err(_) => Err(err),
+                Err(proxy_err) => Err(FetchError::Fallback {
+                    direct: err.to_string(),
+                    proxy: proxy_err.to_string(),
+                }),
             }
         }
         Err(err) => Err(err),

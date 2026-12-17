@@ -21,14 +21,16 @@ pub(crate) struct StartPlan {
 pub(crate) struct RuntimeTopology {
     pub(crate) tags: HashSet<String>,
     pub(crate) auto_tags: HashSet<String>,
+    pub(crate) auto_order: Vec<String>,
     pub(crate) names: HashMap<String, String>,
 }
 
 impl RuntimeTopology {
-    fn from_plan(nodes: &[Node], auto_tags: HashSet<String>) -> Self {
+    fn from_plan(nodes: &[Node], auto_order: Vec<String>) -> Self {
         Self {
             tags: nodes.iter().map(|node| node.tag.clone()).collect(),
-            auto_tags,
+            auto_tags: auto_order.iter().cloned().collect(),
+            auto_order,
             names: nodes
                 .iter()
                 .map(|node| (node.tag.clone(), node.name.clone()))
@@ -55,6 +57,7 @@ impl RuntimeTopology {
     pub(crate) fn clear(&mut self) {
         self.tags.clear();
         self.auto_tags.clear();
+        self.auto_order.clear();
         self.names.clear();
     }
 }
@@ -357,14 +360,12 @@ impl App {
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
-        let metadata = self.binary_manager.metadata();
-        let version = metadata
-            .as_ref()
-            .map(|metadata| metadata.version.clone())
+        let version = self
+            .binary_state
+            .binary_version
+            .clone()
             .unwrap_or_else(|| "-".to_string());
-        let digest = metadata
-            .and_then(|metadata| metadata.sha256)
-            .unwrap_or_default();
+        let digest = self.binary_state.binary_sha256.clone().unwrap_or_default();
         Some(format!("{version}:{digest}:{}:{modified}", file.len()))
     }
 
@@ -492,11 +493,11 @@ impl App {
         if !self.startup_lkg_active {
             return false;
         }
-        self.startup_lkg_active = false;
         let latest = merge_nodes(&self.subscription_state.subscriptions);
         if latest.is_empty() {
             return false;
         }
+        self.startup_lkg_active = false;
         let current: HashSet<&str> = self
             .metrics_state
             .nodes
@@ -512,6 +513,24 @@ impl App {
         }
         self.recompute_nodes();
         true
+    }
+
+    fn drop_pending_selection_missing_from_topology(&mut self) {
+        let Some(PendingSelection::Node(tag)) = self.selection_state.pending_selection.clone()
+        else {
+            return;
+        };
+        if self.proxy_runtime.topology.contains(&tag) {
+            return;
+        }
+        self.selection_state.pending_selection = None;
+        if self.selection_state.preferred_node.as_deref() == Some(tag.as_str()) {
+            self.selection_state.preferred_node = None;
+        }
+        self.logger.app(
+            LogLevel::Info,
+            format!("pending node selection dropped: {tag} is not in the started configuration"),
+        );
     }
 
     pub(super) fn start_proxy_with_plan(
@@ -551,8 +570,8 @@ impl App {
                 preferred = None;
             }
         }
-        self.proxy_runtime.topology =
-            RuntimeTopology::from_plan(&plan.nodes, filtered.into_iter().collect());
+        self.proxy_runtime.topology = RuntimeTopology::from_plan(&plan.nodes, filtered);
+        self.drop_pending_selection_missing_from_topology();
         self.proxy_runtime.status = ProxyStatus::Starting;
         self.proxy_runtime.epoch = self.proxy_runtime.epoch.wrapping_add(1);
         let epoch = self.proxy_runtime.epoch;

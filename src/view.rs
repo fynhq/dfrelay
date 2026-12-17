@@ -11,6 +11,15 @@ use crate::singbox::clash::MetricsSnapshot;
 use crate::singbox::tags;
 use crate::state::{Overlay, Page, ProxyStatus, SettingsItem, SetupState};
 
+pub fn format_uptime_display(secs: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs / 60) % 60,
+        secs % 60
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeView {
     pub tag: String,
@@ -218,12 +227,11 @@ pub struct View {
     pub restart_confirm: bool,
     pub rollback_confirm: bool,
     pub restart_in_progress: bool,
-    pub quitting: bool,
     pub help_scroll: usize,
     pub binary_path: String,
     pub config_path: String,
     pub inbox_path: String,
-    pub uptime: String,
+    pub uptime_secs: Option<u64>,
     pub listen: String,
     pub current_node: Option<String>,
     pub selection_mode_auto: bool,
@@ -295,8 +303,8 @@ impl View {
         }
     }
 
-    pub fn uptime(&self) -> &str {
-        &self.uptime
+    pub fn uptime_text(&self) -> Option<String> {
+        self.uptime_secs.map(format_uptime_display)
     }
 
     pub fn listen_addresses(&self) -> &str {

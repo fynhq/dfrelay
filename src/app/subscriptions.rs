@@ -655,6 +655,11 @@ impl App {
     }
 
     pub(super) fn recompute_nodes(&mut self) {
+        let merged = merge_nodes(&self.subscription_state.subscriptions);
+        if merged.is_empty() && self.startup_lkg_active && !self.last_good.sources.is_empty() {
+            return;
+        }
+        self.startup_lkg_active = false;
         let selected_tag = if self.ui_state.page == Page::Nodes {
             self.metrics_state
                 .nodes
@@ -663,7 +668,7 @@ impl App {
         } else {
             None
         };
-        self.metrics_state.nodes = merge_nodes(&self.subscription_state.subscriptions);
+        self.metrics_state.nodes = merged;
         self.prune_node_state();
         self.sync_preferred_node();
         if let Some(tag) = selected_tag {
@@ -799,6 +804,9 @@ impl App {
                     .any(|config| &config.id == id)
             });
         if self.handle_suspicious_subscription_result(&ordered, true) {
+            if recovery_refresh {
+                self.health.recovery_refresh_pending = true;
+            }
             return;
         }
         let node_count: usize = ordered.iter().map(|item| item.nodes.len()).sum();

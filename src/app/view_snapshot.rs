@@ -182,12 +182,14 @@ impl App {
             restart_confirm: self.ui_state.confirm == ConfirmAction::Restart,
             rollback_confirm: self.ui_state.confirm == ConfirmAction::Rollback,
             restart_in_progress: self.proxy_runtime.restart_phase.in_progress(),
-            quitting: self.should_quit,
             help_scroll: self.ui_state.help_scroll,
             binary_path: self.paths.binary().display().to_string(),
             config_path: self.paths.config_file.display().to_string(),
             inbox_path: self.paths.inbox_dir.display().to_string(),
-            uptime: self.uptime(),
+            uptime_secs: self
+                .proxy_runtime
+                .started_at
+                .map(|started| started.elapsed().as_secs()),
             listen: self.listen_addresses(),
             current_node: self.current_node(),
             selection_mode_auto: self.selection_mode_auto(),

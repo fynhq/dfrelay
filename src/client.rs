@@ -29,7 +29,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 use crate::i18n::Lang;
 use crate::ipc::{ClientMsg, InputCode, ServerMsg, PROTOCOL_VERSION};
-use crate::state::Page;
+use crate::state::{Page, ProxyStatus};
 use crate::theme::Palette;
 use crate::view::View;
 
@@ -69,6 +69,7 @@ pub async fn run(socket: PathBuf, lang: Lang) -> anyhow::Result<()> {
         let input_stop = Arc::new(AtomicBool::new(false));
         spawn_input(in_tx, input_stop.clone());
         let mut view: Option<View> = None;
+        let mut view_uptime_base: Option<(u64, Instant)> = None;
         let mut parse_errors = 0usize;
         let mut note: Option<&'static str> = None;
         let mut last_help_max: Option<u16> = None;
@@ -88,6 +89,11 @@ pub async fn run(socket: PathBuf, lang: Lang) -> anyhow::Result<()> {
                         terminal.resize(terminal.size()?.into())?;
                         last_page = Some(current.page);
                         animation_start = Instant::now();
+                    }
+                }
+                if let (Some(current), Some((base, at))) = (view.as_mut(), view_uptime_base) {
+                    if current.status == ProxyStatus::Running {
+                        current.uptime_secs = Some(base.saturating_add(at.elapsed().as_secs()));
                     }
                 }
                 let tick = (animation_start.elapsed().as_millis() / 100) as u64;
@@ -138,9 +144,6 @@ pub async fn run(socket: PathBuf, lang: Lang) -> anyhow::Result<()> {
                     match line {
                         Ok(Some(line)) => match serde_json::from_str::<ServerMsg>(&line) {
                             Ok(ServerMsg::View(frame)) => {
-                                if frame.quitting {
-                                    break;
-                                }
                                 animation_period = crate::ui::animation_period(&frame);
                                 animation_deadline = animation_period.map(|period| {
                                     crate::ui::next_animation_deadline(
@@ -149,11 +152,10 @@ pub async fn run(socket: PathBuf, lang: Lang) -> anyhow::Result<()> {
                                         Instant::now(),
                                     )
                                 });
-                                let changed = view.as_ref() != Some(frame.as_ref());
+                                view_uptime_base =
+                                    frame.uptime_secs.map(|secs| (secs, Instant::now()));
                                 view = Some(*frame);
-                                if changed {
-                                    needs_draw = true;
-                                }
+                                needs_draw = true;
                             }
                             Ok(ServerMsg::Busy) => {
                                 note = Some(lang.text().msg_attach_busy);

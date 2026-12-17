@@ -649,7 +649,7 @@ impl App {
                         .await;
                 }
                 Some(Err(err)) => {
-                    let _ = tx.send(AppEvent::Error(err.to_string())).await;
+                    let _ = tx.send(AppEvent::ErrorNotice(err.to_string())).await;
                 }
                 None => {}
             }

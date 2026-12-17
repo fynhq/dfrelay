@@ -20,7 +20,7 @@ use crate::app::{AppEvent, BackgroundTask};
 use crate::view::{DaemonStatus, View};
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(120);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
@@ -49,7 +49,7 @@ fn rate_bucket(message: &ClientMsg) -> RateBucket {
         | ClientMsg::Shutdown => RateBucket::Control,
     }
 }
-const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(20);
 const OUTDATED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const EVENT_QUEUE_SOFT_LIMIT: usize = 512;
@@ -394,7 +394,7 @@ async fn handle_client(
     let mut control_count = 0usize;
     let mut total_count = 0usize;
     loop {
-        if pressure.should_defer_input() {
+        if viewer && pressure.should_defer_input() {
             tokio::time::sleep(INPUT_BACKPRESSURE_DELAY).await;
             continue;
         }

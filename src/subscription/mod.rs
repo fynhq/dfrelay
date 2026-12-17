@@ -195,7 +195,7 @@ fn fetch_error_kind(err: &FetchError) -> SubscriptionErrorKind {
             _ => SubscriptionErrorKind::Other,
         },
         FetchError::Resolve(_) => SubscriptionErrorKind::Dns,
-        FetchError::Request(_) => SubscriptionErrorKind::Network,
+        FetchError::Request(_) | FetchError::Fallback { .. } => SubscriptionErrorKind::Network,
         FetchError::BlockedRedirect | FetchError::InsecureRedirect => {
             SubscriptionErrorKind::Redirect
         }

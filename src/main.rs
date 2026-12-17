@@ -330,7 +330,7 @@ async fn stop_daemon(paths: &Paths) -> anyhow::Result<()> {
         };
         service::control(&identity, ServiceAction::Stop, Some(status.pid))
             .context("stop DFRelay through the service manager")?;
-        wait_for_socket_gone(&socket, Duration::from_secs(15))
+        wait_for_socket_gone(&socket, Duration::from_secs(20))
             .await
             .with_context(|| {
                 format!(
@@ -433,7 +433,7 @@ async fn stop_outdated_daemon(paths: &Paths, daemon_protocol: u32) -> anyhow::Re
             Ok(_) => {}
             Err(err) => return Err(err).context("stop DFRelay through the service manager"),
         }
-        wait_for_socket_gone(&socket, Duration::from_secs(15))
+        wait_for_socket_gone(&socket, Duration::from_secs(20))
             .await
             .with_context(|| {
                 format!(

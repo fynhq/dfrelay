@@ -42,7 +42,7 @@ impl App {
                     let _ = tx.send(AppEvent::SelectionApplied).await;
                 }
                 Some(Err(err)) => {
-                    let _ = tx.send(AppEvent::Error(err.to_string())).await;
+                    let _ = tx.send(AppEvent::ErrorNotice(err.to_string())).await;
                 }
                 None => {}
             }
@@ -104,19 +104,12 @@ impl App {
         };
         let (target, label, notice) = match pending {
             PendingSelection::Auto => {
-                let Some(mut target) = self.auto_selection_target() else {
+                let Some(target) = self.pending_auto_target() else {
                     let message = self.text().no_matching_nodes.to_string();
                     self.ui_state.last_error = Some(message.clone());
                     self.logger.app(LogLevel::Warn, message);
                     return;
                 };
-                if target == tags::AUTO && !self.proxy_runtime.topology.has_auto_group() {
-                    target = self
-                        .auto_candidate_tags()
-                        .first()
-                        .cloned()
-                        .unwrap_or(target);
-                }
                 (
                     target,
                     self.text().msg_auto_enabled.to_string(),
@@ -124,6 +117,20 @@ impl App {
                 )
             }
             PendingSelection::Node(tag) => {
+                if !self.proxy_runtime.topology.is_empty()
+                    && !self.proxy_runtime.topology.contains(&tag)
+                {
+                    if self.selection_state.preferred_node.as_deref() == Some(tag.as_str()) {
+                        self.selection_state.preferred_node = None;
+                    }
+                    self.logger.app(
+                        LogLevel::Info,
+                        format!(
+                            "pending node selection skipped: {tag} is not in the running configuration"
+                        ),
+                    );
+                    return;
+                }
                 let name = self
                     .metrics_state
                     .nodes
@@ -204,6 +211,16 @@ impl App {
                 LogLevel::Info,
                 "keyword candidates are available again; leaving emergency-all mode",
             );
+        }
+    }
+
+    pub(super) fn pending_auto_target(&self) -> Option<String> {
+        if self.proxy_runtime.topology.has_auto_group() {
+            Some(tags::AUTO.to_string())
+        } else if let Some(first) = self.proxy_runtime.topology.auto_order.first() {
+            Some(first.clone())
+        } else {
+            self.auto_selection_target()
         }
     }
 

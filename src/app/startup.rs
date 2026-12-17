@@ -24,7 +24,11 @@ impl App {
         }
         if self.proxy_busy() {
             if let Some(client_id) = client_id {
-                self.ack(client_id, false, "proxy state is changing");
+                if self.proxy_runtime.status == ProxyStatus::Starting {
+                    self.selection_state.pending_start.insert(client_id);
+                } else {
+                    self.ack(client_id, false, "proxy state is changing");
+                }
             }
             return;
         }

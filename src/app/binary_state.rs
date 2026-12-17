@@ -4,6 +4,7 @@ use super::*;
 pub(crate) struct BinaryState {
     pub(crate) binary_version: Option<String>,
     pub(crate) binary_verified: Option<bool>,
+    pub(crate) binary_sha256: Option<String>,
     pub(crate) binary_installed: bool,
     pub(crate) latest_binary_version: Option<String>,
     pub(crate) previous_binary_available: bool,

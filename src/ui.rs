@@ -134,12 +134,12 @@ fn render_header(
     palette: Palette,
 ) {
     let text = view.text();
-    let status_text = if view.status == ProxyStatus::Running && view.uptime() != text.common_none {
-        view.config
+    let status_text = match (view.status == ProxyStatus::Running, view.uptime_text()) {
+        (true, Some(uptime)) => view
+            .config
             .language
-            .running_with_uptime(text.status_running, view.uptime())
-    } else {
-        view.status.label(text).to_string()
+            .running_with_uptime(text.status_running, &uptime),
+        _ => view.status.label(text).to_string(),
     };
     let status_style = match view.status {
         ProxyStatus::Running => Style::default().fg(Color::Green),
@@ -279,6 +279,7 @@ fn binary_version_text(version: Option<&str>) -> Option<String> {
 
 fn dashboard_lines(view: &View, width: usize) -> Vec<Line<'static>> {
     let text = view.text();
+    let label_width = dashboard_label_width(text);
     let binary_version =
         binary_version_text(view.binary_version.as_deref()).unwrap_or_else(|| "—".to_string());
     let mut lines = Vec::new();
@@ -287,6 +288,7 @@ fn dashboard_lines(view: &View, width: usize) -> Vec<Line<'static>> {
         text.listen,
         view.listen_addresses().to_string(),
         width,
+        label_width,
     );
     push_key_value(
         &mut lines,
@@ -298,6 +300,7 @@ fn dashboard_lines(view: &View, width: usize) -> Vec<Line<'static>> {
         })
         .to_string(),
         width,
+        label_width,
     );
     push_key_value(
         &mut lines,
@@ -306,6 +309,7 @@ fn dashboard_lines(view: &View, width: usize) -> Vec<Line<'static>> {
             .map(str::to_string)
             .unwrap_or_else(|| text.no_nodes.to_string()),
         width,
+        label_width,
     );
     push_key_value(
         &mut lines,
@@ -314,16 +318,34 @@ fn dashboard_lines(view: &View, width: usize) -> Vec<Line<'static>> {
             .map(|delay| format!("{delay} ms"))
             .unwrap_or_else(|| "—".to_string()),
         width,
+        label_width,
     );
-    lines.extend(multi_value_lines(text.local_ip, &view.local_ips, width));
-    lines.extend(multi_value_lines(text.proxy_ip, &view.proxy_ips, width));
+    lines.extend(multi_value_lines(
+        text.local_ip,
+        &view.local_ips,
+        width,
+        label_width,
+    ));
+    lines.extend(multi_value_lines(
+        text.proxy_ip,
+        &view.proxy_ips,
+        width,
+        label_width,
+    ));
     push_key_value(
         &mut lines,
         text.version,
         format!("v{}", crate::version::DISPLAY),
         width,
+        label_width,
     );
-    push_key_value(&mut lines, text.binary_version, binary_version, width);
+    push_key_value(
+        &mut lines,
+        text.binary_version,
+        binary_version,
+        width,
+        label_width,
+    );
     push_key_value(
         &mut lines,
         text.subscription_summary,
@@ -332,13 +354,15 @@ fn dashboard_lines(view: &View, width: usize) -> Vec<Line<'static>> {
             view.subscription_count, view.node_count, text.nodes_title
         ),
         width,
+        label_width,
     );
-    let error_lines = key_value_wrapped(
+    let error_lines = key_value_wrapped_with(
         text.last_error,
         view.last_error
             .clone()
             .unwrap_or_else(|| text.no_error.to_string()),
         width,
+        label_width,
     );
     let error_style = if view.last_error.is_some() {
         Style::default().fg(Color::Red)
@@ -349,11 +373,42 @@ fn dashboard_lines(view: &View, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
-fn push_key_value(lines: &mut Vec<Line<'static>>, label: &str, value: String, width: usize) {
-    lines.extend(key_value_wrapped(label, value, width));
+fn dashboard_label_width(text: &Text) -> usize {
+    [
+        text.listen,
+        text.selection_mode,
+        text.current_node,
+        text.latency,
+        text.local_ip,
+        text.proxy_ip,
+        text.version,
+        text.binary_version,
+        text.subscription_summary,
+        text.last_error,
+    ]
+    .iter()
+    .map(|label| UnicodeWidthStr::width(*label) + 2)
+    .max()
+    .unwrap_or(0)
+    .max(DASHBOARD_LABEL_WIDTH)
 }
 
-fn multi_value_lines(label: &str, values: &[String], width: usize) -> Vec<Line<'static>> {
+fn push_key_value(
+    lines: &mut Vec<Line<'static>>,
+    label: &str,
+    value: String,
+    width: usize,
+    label_width: usize,
+) {
+    lines.extend(key_value_wrapped_with(label, value, width, label_width));
+}
+
+fn multi_value_lines(
+    label: &str,
+    values: &[String],
+    width: usize,
+    label_width: usize,
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut values = values.iter();
     push_key_value(
@@ -361,9 +416,10 @@ fn multi_value_lines(label: &str, values: &[String], width: usize) -> Vec<Line<'
         label,
         values.next().cloned().unwrap_or_else(|| "—".to_string()),
         width,
+        label_width,
     );
     for value in values {
-        push_key_value(&mut lines, "", value.clone(), width);
+        push_key_value(&mut lines, "", value.clone(), width, label_width);
     }
     lines
 }
@@ -1847,9 +1903,19 @@ fn truncate_to_width(text: &str, max: usize) -> String {
 
 const DASHBOARD_LABEL_WIDTH: usize = 15;
 
+#[cfg(test)]
 fn key_value_wrapped(label: &str, value: String, width: usize) -> Vec<Line<'static>> {
-    let value_width = width.saturating_sub(DASHBOARD_LABEL_WIDTH).max(1);
-    setup_lines(label, value, DASHBOARD_LABEL_WIDTH, value_width)
+    key_value_wrapped_with(label, value, width, DASHBOARD_LABEL_WIDTH)
+}
+
+fn key_value_wrapped_with(
+    label: &str,
+    value: String,
+    width: usize,
+    label_width: usize,
+) -> Vec<Line<'static>> {
+    let value_width = width.saturating_sub(label_width).max(1);
+    setup_lines(label, value, label_width, value_width)
 }
 
 #[cfg(test)]

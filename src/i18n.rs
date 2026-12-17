@@ -301,7 +301,6 @@ pub struct Text {
     pub(crate) common_on: &'static str,
     pub(crate) common_off: &'static str,
     pub(crate) common_auto: &'static str,
-    pub(crate) common_none: &'static str,
     pub(crate) terminal_too_small: &'static str,
 }
 

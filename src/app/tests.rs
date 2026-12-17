@@ -64,6 +64,8 @@ async fn attach_client(app: &mut App, id: u64, viewer: bool) -> mpsc::UnboundedR
 fn set_runtime_topology(app: &mut App, tags: &[&str], auto_tags: &[&str]) {
     app.proxy_runtime.topology.tags = tags.iter().map(|tag| (*tag).to_string()).collect();
     app.proxy_runtime.topology.auto_tags = auto_tags.iter().map(|tag| (*tag).to_string()).collect();
+    app.proxy_runtime.topology.auto_order =
+        auto_tags.iter().map(|tag| (*tag).to_string()).collect();
 }
 
 fn set_latest_subscription_nodes(app: &mut App, nodes: Vec<Node>) {
@@ -3845,4 +3847,191 @@ async fn publish_view_skips_identical_frames() {
         let current = view_rx.borrow_and_update();
         assert_eq!(current.as_ref().unwrap().page, Page::Nodes);
     }
+}
+
+#[tokio::test]
+async fn transient_error_notice_does_not_set_persistent_error() {
+    let (mut app, _dir) = test_app().await;
+    app.handle_event(AppEvent::ErrorNotice("HTTP 504".to_string()))
+        .await;
+    assert!(app.ui_state.last_error.is_none());
+    assert_eq!(app.ui_state.message.as_deref(), Some("HTTP 504"));
+}
+
+#[tokio::test]
+async fn binary_install_success_clears_previous_error() {
+    let (mut app, _dir) = test_app().await;
+    app.ui_state.last_error = Some("download failed".to_string());
+    app.handle_event(AppEvent::InstallDone(Ok(
+        crate::singbox::binary::BinaryMetadata {
+            version: "1.14.4".to_string(),
+            source: "test".to_string(),
+            sha256: Some("abc".to_string()),
+            installed_at: "2026-12-17 00:00:00".to_string(),
+            verified: true,
+        },
+    )))
+    .await;
+    assert!(app.ui_state.last_error.is_none());
+    assert_eq!(app.binary_state.binary_sha256.as_deref(), Some("abc"));
+}
+
+#[tokio::test]
+async fn pending_auto_start_is_retried_by_tick_after_setup_finishes() {
+    let (mut app, _dir) = test_app().await;
+    app.metrics_state.nodes = vec![tagged_node("A", "n1")];
+    app.selection_state.pending_auto_start = true;
+    app.binary_state.setup.downloading = true;
+    app.on_tick().await;
+    assert!(app.selection_state.pending_auto_start);
+    assert_eq!(app.proxy_runtime.status, ProxyStatus::Stopped);
+
+    std::fs::write(app.paths.binary(), b"").unwrap();
+    app.binary_state.setup.downloading = false;
+    app.on_tick().await;
+    assert_eq!(app.proxy_runtime.status, ProxyStatus::Starting);
+    if let Some(task) = app.proxy_runtime.start_task.take() {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn start_request_while_starting_waits_for_completion() {
+    let (mut app, _dir) = test_app().await;
+    let mut rx = attach_client(&mut app, 1, false).await;
+    app.proxy_runtime.status = ProxyStatus::Starting;
+    app.handle_start_request(Some(1));
+    assert!(app.selection_state.pending_start.contains(&1));
+    assert!(rx.try_recv().is_err());
+    app.ack_pending_start(true, "proxy started");
+    assert!(matches!(rx.try_recv(), Ok(ServerMsg::Ack { ok: true, .. })));
+}
+
+#[tokio::test]
+async fn recompute_nodes_exits_last_good_mode_so_plan_sources_match_nodes() {
+    let (mut app, _dir) = test_app().await;
+    app.startup_lkg_active = true;
+    app.metrics_state.nodes = vec![tagged_node("lkg", "n-lkg")];
+    set_latest_subscription_nodes(&mut app, vec![tagged_node("latest", "n-latest")]);
+    app.recompute_nodes();
+    assert!(!app.startup_lkg_active);
+    assert_eq!(app.metrics_state.nodes[0].tag, "n-latest");
+    let plan = app.current_start_plan();
+    let source_tags: Vec<String> = plan
+        .sources
+        .iter()
+        .flat_map(|source| source.nodes.iter().map(|node| node.tag.clone()))
+        .collect();
+    assert_eq!(source_tags, vec!["n-latest".to_string()]);
+    assert_eq!(plan.nodes[0].tag, "n-latest");
+}
+
+#[tokio::test]
+async fn empty_live_refresh_keeps_last_good_nodes_before_first_start() {
+    let (mut app, _dir) = test_app().await;
+    app.startup_lkg_active = true;
+    app.last_good.loaded = true;
+    app.last_good.sources = vec![PlanSource {
+        id: "s-1".to_string(),
+        url_hash: "hash".to_string(),
+        nodes: vec![tagged_node("lkg", "n-lkg")],
+    }];
+    app.metrics_state.nodes = vec![tagged_node("lkg", "n-lkg")];
+    app.recompute_nodes();
+    assert!(app.startup_lkg_active);
+    assert_eq!(app.metrics_state.nodes[0].tag, "n-lkg");
+}
+
+#[tokio::test]
+async fn failed_last_good_promotion_keeps_mode_when_no_live_nodes_exist() {
+    let (mut app, _dir) = test_app().await;
+    app.startup_lkg_active = true;
+    app.metrics_state.nodes = vec![tagged_node("lkg", "n-lkg")];
+    assert!(!app.promote_latest_cache_after_lkg_failure());
+    assert!(app.startup_lkg_active);
+    assert_eq!(app.metrics_state.nodes[0].tag, "n-lkg");
+}
+
+#[tokio::test]
+async fn start_drops_pending_node_missing_from_plan() {
+    let (mut app, _dir) = test_app().await;
+    std::fs::write(app.paths.binary(), b"").unwrap();
+    app.metrics_state.nodes = vec![tagged_node("A", "n1")];
+    app.selection_state.preferred_node = Some("n-missing".to_string());
+    app.selection_state.pending_selection = Some(PendingSelection::Node("n-missing".to_string()));
+    let plan = app.current_start_plan();
+    assert!(app.start_proxy_with_plan(plan, None).is_ok());
+    assert!(app.selection_state.pending_selection.is_none());
+    assert!(app.selection_state.preferred_node.is_none());
+    assert!(app.proxy_runtime.topology.contains("n1"));
+    if let Some(task) = app.proxy_runtime.start_task.take() {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn apply_pending_selection_skips_a_node_missing_from_topology() {
+    let (mut app, _dir) = test_app().await;
+    app.metrics_state.nodes = vec![tagged_node("A", "n1")];
+    set_runtime_topology(&mut app, &["n1"], &["n1"]);
+    app.selection_state.preferred_node = Some("n-missing".to_string());
+    app.selection_state.pending_selection = Some(PendingSelection::Node("n-missing".to_string()));
+    app.apply_pending_selection();
+    assert!(app.selection_state.preferred_node.is_none());
+    assert!(app.selection_state.pending_selection.is_none());
+    assert!(app.proxy_runtime.start_task.is_none());
+    assert!(app.ui_state.last_error.is_none());
+}
+
+#[tokio::test]
+async fn pending_auto_target_prefers_the_running_topology() {
+    let (mut app, _dir) = test_app().await;
+    app.metrics_state.nodes = vec![tagged_node("A", "n1"), tagged_node("B", "n2")];
+    set_runtime_topology(&mut app, &["n1", "n2"], &["n2"]);
+    assert_eq!(app.pending_auto_target().as_deref(), Some("n2"));
+    set_runtime_topology(&mut app, &["n1", "n2"], &["n2", "n1"]);
+    assert_eq!(app.pending_auto_target().as_deref(), Some("auto"));
+}
+
+#[tokio::test]
+async fn recovery_refresh_pending_survives_a_suspicious_subscription_result() {
+    let (mut app, _dir) = test_app().await;
+    let subscription = SubscriptionConfig {
+        id: "s-1".to_string(),
+        name: "airport".to_string(),
+        url: "https://example.com/sub".to_string(),
+        enabled: true,
+    };
+    app.config.subscriptions.push(subscription.clone());
+    let mut previous = empty_runtime(subscription.clone());
+    previous.nodes = (0..10)
+        .map(|index| tagged_node(&format!("old{index}"), &format!("n-old{index}")))
+        .collect();
+    app.subscription_state.subscriptions = vec![previous];
+    let mut candidate = empty_runtime(subscription);
+    candidate.nodes = vec![tagged_node("new", "n-new")];
+    let seq = app.next_subscription_seq();
+    app.subscription_state
+        .subscription_refresh_seq
+        .insert("s-1".to_string(), seq);
+    app.health.recovery_refresh_pending = true;
+
+    app.handle_event(AppEvent::Subscriptions {
+        seq,
+        runtimes: vec![candidate],
+    })
+    .await;
+
+    assert!(app.subscription_state.suspect_refresh.is_some());
+    assert!(app.health.recovery_refresh_pending);
+}
+
+#[tokio::test]
+async fn log_generation_advances_when_lines_are_added() {
+    let (app, _dir) = test_app().await;
+    let before = app.logger.generation();
+    app.logger.app(LogLevel::Info, "probe line");
+    assert_eq!(app.logger.generation(), before.wrapping_add(1));
+    app.logger.clear_view();
+    assert_eq!(app.logger.generation(), before.wrapping_add(2));
 }

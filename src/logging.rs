@@ -314,6 +314,7 @@ struct Inner {
     dir: PathBuf,
     date: String,
     lines: VecDeque<LogLine>,
+    generation: u64,
     app_level: LogLevel,
     singbox_level: LogLevel,
     last_warning: Option<Instant>,
@@ -346,6 +347,7 @@ impl Inner {
             component: Component::App,
             message: text,
         });
+        self.generation = self.generation.wrapping_add(1);
         while self.lines.len() > MAX_BUFFER_LINES {
             self.lines.pop_front();
         }
@@ -470,6 +472,7 @@ impl Logger {
             dir: dir.to_path_buf(),
             date: date.clone(),
             lines: VecDeque::new(),
+            generation: 0,
             app_level,
             singbox_level,
             last_warning: None,
@@ -525,6 +528,7 @@ impl Logger {
             message: crate::text::sanitize_owned(message),
         };
         inner.lines.push_back(line.clone());
+        inner.generation = inner.generation.wrapping_add(1);
         while inner.lines.len() > MAX_BUFFER_LINES {
             inner.lines.pop_front();
         }
@@ -628,6 +632,15 @@ impl Logger {
             Err(poisoned) => poisoned.into_inner(),
         };
         inner.lines.clear();
+        inner.generation = inner.generation.wrapping_add(1);
+    }
+
+    pub fn generation(&self) -> u64 {
+        let inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner.generation
     }
 
     pub fn current_file(&self) -> PathBuf {

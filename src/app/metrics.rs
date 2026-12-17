@@ -238,7 +238,7 @@ impl App {
                             clear_testing: true,
                         })
                         .await;
-                    let _ = tx.send(AppEvent::Error(err.to_string())).await;
+                    let _ = tx.send(AppEvent::ErrorNotice(err.to_string())).await;
                 }
             }
         });
