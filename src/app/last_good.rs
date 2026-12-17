@@ -3,7 +3,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Config, Paths, SubscriptionConfig};
+use crate::config::{Paths, SubscriptionConfig};
 use crate::fsutil;
 use crate::subscription::{self, cache, model::Node};
 
@@ -16,8 +16,6 @@ const MAX_LAST_GOOD_BYTES: u64 = 32 * 1024 * 1024;
 struct LastGoodFile {
     version: u32,
     saved_at: String,
-    config_fingerprint: String,
-    binary_identity: Option<String>,
     subscriptions: Vec<LastGoodSubscription>,
 }
 
@@ -114,11 +112,6 @@ pub(super) fn load(
     }))
 }
 
-pub(super) fn fingerprint(config: &Config) -> String {
-    let bytes = serde_json::to_vec(config).unwrap_or_default();
-    crate::hex::encode(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref())
-}
-
 impl super::App {
     pub(super) fn prune_last_good_sources(&mut self) {
         let path = self.paths.last_good();
@@ -196,8 +189,6 @@ impl super::App {
         let snapshot = LastGoodFile {
             version: LAST_GOOD_VERSION,
             saved_at: saved_at.clone(),
-            config_fingerprint: fingerprint(&self.config),
-            binary_identity: plan.binary_identity.clone(),
             subscriptions: plan
                 .sources
                 .iter()
@@ -259,6 +250,29 @@ mod tests {
     use crate::subscription::SubscriptionRuntime;
     use serde_json::json;
 
+    #[test]
+    fn legacy_snapshots_with_removed_fields_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let sub = config("one", "https://example.com/sub");
+        let legacy = serde_json::json!({
+            "version": LAST_GOOD_VERSION,
+            "saved_at": "2026-12-08T00:00:00Z",
+            "config_fingerprint": "unused",
+            "binary_identity": "1.14.4:abc:1:2",
+            "subscriptions": [{
+                "id": sub.id,
+                "url_hash": cache::url_hash(&sub.url),
+                "nodes": [node()]
+            }]
+        });
+        std::fs::write(paths.last_good(), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let loaded = load(&paths, &[sub])
+            .unwrap()
+            .expect("legacy snapshot loads");
+        assert_eq!(loaded.nodes.len(), 1);
+    }
+
     async fn build_app(last_updated: String) -> (super::super::App, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::discover(
@@ -279,8 +293,6 @@ mod tests {
         let snapshot = LastGoodFile {
             version: LAST_GOOD_VERSION,
             saved_at: "2026-12-08T00:00:00Z".to_string(),
-            config_fingerprint: fingerprint(&config),
-            binary_identity: None,
             subscriptions: vec![LastGoodSubscription {
                 id: subscription.id.clone(),
                 url_hash: cache::url_hash(&subscription.url),
@@ -381,8 +393,6 @@ mod tests {
         let snapshot = LastGoodFile {
             version: LAST_GOOD_VERSION,
             saved_at: "2026-12-08T00:00:00Z".to_string(),
-            config_fingerprint: fingerprint(&Config::default()),
-            binary_identity: None,
             subscriptions: vec![LastGoodSubscription {
                 id: old.id.clone(),
                 url_hash: cache::url_hash(&old.url),
@@ -404,8 +414,6 @@ mod tests {
         let snapshot = LastGoodFile {
             version: LAST_GOOD_VERSION,
             saved_at: "2026-12-08T00:00:00Z".to_string(),
-            config_fingerprint: fingerprint(&Config::default()),
-            binary_identity: None,
             subscriptions: Vec::new(),
         };
         write_snapshot(&paths.last_good(), &snapshot).unwrap();

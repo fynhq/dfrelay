@@ -123,12 +123,13 @@ fn parse_proxy(proxy: &Mapping, source: &str) -> Result<Node, String> {
         if network == "http" {
             return Err("unsupported transport: http (Clash HTTP obfs)".to_string());
         }
-        let has_public_key = yaml_get(proxy, "reality-opts")
+        let has_public_key = proxy
+            .get("reality-opts")
             .and_then(Value::as_object)
             .and_then(|mapping| mapping.get("public-key"))
             .and_then(Value::as_str)
             .is_some_and(|key| !key.is_empty());
-        if yaml_get(proxy, "reality-opts").is_some() && !has_public_key {
+        if proxy.get("reality-opts").is_some() && !has_public_key {
             return Err("reality-opts missing public-key".to_string());
         }
     }
@@ -285,7 +286,7 @@ fn parse_proxy(proxy: &Mapping, source: &str) -> Result<Node, String> {
         "anytls" => {
             if ["shadow-tls-opts", "restls-opts", "jls-opts"]
                 .iter()
-                .any(|key| yaml_get(proxy, key).is_some())
+                .any(|key| proxy.get(*key).is_some())
             {
                 return Err("anytls camouflage variant is not supported".to_string());
             }
@@ -334,8 +335,8 @@ fn attach_transport_tls(
     outbound: &mut Map<String, Value>,
 ) -> Result<(), String> {
     attach_transport(proxy, network, outbound);
-    let enabled = tls_enabled(proxy) || yaml_get(proxy, "reality-opts").is_some();
-    if enabled || network == "ws" || network == "grpc" {
+    let enabled = tls_enabled(proxy) || proxy.get("reality-opts").is_some();
+    if enabled {
         outbound.insert("tls".into(), tls_value(proxy, enabled)?);
     }
     Ok(())
@@ -346,17 +347,17 @@ fn attach_transport(proxy: &Mapping, network: &str, outbound: &mut Map<String, V
         "ws" => {
             let mut transport = Map::new();
             transport.insert("type".into(), json!("ws"));
-            if let Some(opts) = yaml_get(proxy, "ws-opts") {
+            if let Some(opts) = proxy.get("ws-opts") {
                 if let Some(path) = opts
                     .as_object()
-                    .and_then(|mapping| yaml_get(mapping, "path"))
+                    .and_then(|mapping| mapping.get("path"))
                     .and_then(Value::as_str)
                 {
                     transport.insert("path".into(), json!(path));
                 }
                 if let Some(headers) = opts
                     .as_object()
-                    .and_then(|mapping| yaml_get(mapping, "headers"))
+                    .and_then(|mapping| mapping.get("headers"))
                     .and_then(Value::as_object)
                 {
                     let mut header_map = Map::new();
@@ -375,9 +376,10 @@ fn attach_transport(proxy: &Mapping, network: &str, outbound: &mut Map<String, V
         "grpc" => {
             let mut transport = Map::new();
             transport.insert("type".into(), json!("grpc"));
-            if let Some(service_name) = yaml_get(proxy, "grpc-opts")
+            if let Some(service_name) = proxy
+                .get("grpc-opts")
                 .and_then(Value::as_object)
-                .and_then(|mapping| yaml_get(mapping, "grpc-service-name"))
+                .and_then(|mapping| mapping.get("grpc-service-name"))
                 .and_then(Value::as_str)
             {
                 transport.insert("service_name".into(), json!(service_name));
@@ -387,16 +389,13 @@ fn attach_transport(proxy: &Mapping, network: &str, outbound: &mut Map<String, V
         "h2" | "http" => {
             let mut transport = Map::new();
             transport.insert("type".into(), json!("http"));
-            if let Some(opts) = yaml_get(proxy, "h2-opts") {
-                if let Some(host) = opts
-                    .as_object()
-                    .and_then(|mapping| yaml_get(mapping, "host"))
-                {
+            if let Some(opts) = proxy.get("h2-opts") {
+                if let Some(host) = opts.as_object().and_then(|mapping| mapping.get("host")) {
                     transport.insert("host".into(), host.clone());
                 }
                 if let Some(path) = opts
                     .as_object()
-                    .and_then(|mapping| yaml_get(mapping, "path"))
+                    .and_then(|mapping| mapping.get("path"))
                     .and_then(Value::as_str)
                 {
                     transport.insert("path".into(), json!(path));
@@ -409,7 +408,7 @@ fn attach_transport(proxy: &Mapping, network: &str, outbound: &mut Map<String, V
 }
 
 fn tls_enabled(proxy: &Mapping) -> bool {
-    match yaml_get(proxy, "tls") {
+    match proxy.get("tls") {
         Some(Value::Bool(value)) => *value,
         Some(Value::String(value)) => super::outbound::tls_string_enabled(Some(value.as_str())),
         _ => false,
@@ -423,7 +422,7 @@ fn tls_value(proxy: &Mapping, enabled: bool) -> Result<Value, String> {
     let insecure = yaml_bool(proxy, "skip-cert-verify")
         .unwrap_or(false)
         .then_some(true);
-    let alpn = match yaml_get(proxy, "alpn") {
+    let alpn = match proxy.get("alpn") {
         Some(Value::String(value)) => super::outbound::split_alpn_list(value),
         Some(Value::Array(values)) => values
             .iter()
@@ -433,7 +432,7 @@ fn tls_value(proxy: &Mapping, enabled: bool) -> Result<Value, String> {
         _ => Vec::new(),
     };
     let fingerprint = yaml_str(proxy, "client-fingerprint");
-    let reality = match yaml_get(proxy, "reality-opts") {
+    let reality = match proxy.get("reality-opts") {
         Some(reality) => {
             let mapping = reality.as_object().ok_or("reality-opts is not a mapping")?;
             let public_key = mapping
@@ -463,10 +462,6 @@ fn add_auth(proxy: &Mapping, outbound: &mut Map<String, Value>) {
     }
 }
 
-fn yaml_get<'a>(map: &'a Mapping, key: &str) -> Option<&'a Value> {
-    map.get(key)
-}
-
 fn yaml_str<'a>(map: &'a Mapping, key: &str) -> Option<&'a str> {
     map.get(key).and_then(Value::as_str)
 }
@@ -487,7 +482,7 @@ fn insert_duration(
     sing_key: &str,
     outbound: &mut Map<String, Value>,
 ) {
-    let Some(value) = yaml_get(proxy, clash_key) else {
+    let Some(value) = proxy.get(clash_key) else {
         return;
     };
     let duration = match value {

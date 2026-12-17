@@ -333,6 +333,9 @@ impl ProxiesResponse {
         let auto_delay = auto.and_then(ProxyEntry::last_delay);
         let mut node_delays = HashMap::new();
         for (tag, proxy) in &self.proxies {
+            if matches!(tag.as_str(), tags::SELECTOR | tags::AUTO | tags::DIRECT) {
+                continue;
+            }
             if let Some(delay) = proxy.last_delay().filter(|delay| *delay > 0) {
                 node_delays.insert(tag.clone(), delay);
             }
@@ -516,7 +519,8 @@ mod tests {
         assert_eq!(proxies.selection.auto_delay, Some(42));
         assert_eq!(proxies.node_delays.get("n-1a2b3c4d"), Some(&88));
         assert!(!proxies.node_delays.contains_key("n-dead"));
-        assert_eq!(proxies.node_delays.get("auto"), Some(&42));
+        assert!(!proxies.node_delays.contains_key("auto"));
+        assert!(!proxies.node_delays.contains_key("proxy"));
     }
 
     #[test]

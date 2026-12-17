@@ -29,6 +29,8 @@ pub const MAIN_PAGES: [Page; 6] = [
 ];
 
 impl Page {
+    pub const COUNT: usize = 7;
+
     pub fn title(self, text: &Text) -> &'static str {
         match self {
             Self::Dashboard => text.dashboard_title,

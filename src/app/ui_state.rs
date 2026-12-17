@@ -34,7 +34,7 @@ pub(crate) struct UiState {
     pub(crate) dashboard_scroll: usize,
     pub(crate) dashboard_max_scroll: usize,
     pub(crate) selected: usize,
-    pub(crate) page_cursors: [PageCursor; 7],
+    pub(crate) page_cursors: [PageCursor; Page::COUNT],
     pub(crate) log_detail_max_scroll: usize,
     pub(crate) confirm: ConfirmAction,
     pub(crate) log_source: LogSource,
