@@ -13,16 +13,16 @@ pub enum Lang {
 }
 
 impl Lang {
-    pub const ALL: [Self; 6] = [Self::Zh, Self::En, Self::Fa, Self::Ru, Self::Ar, Self::Es];
+    pub const ALL: [Self; 6] = [Self::En, Self::Zh, Self::Ru, Self::Es, Self::Fa, Self::Ar];
 
     pub fn index(self) -> usize {
         match self {
-            Self::Zh => 0,
-            Self::En => 1,
-            Self::Fa => 2,
-            Self::Ru => 3,
-            Self::Ar => 4,
-            Self::Es => 5,
+            Self::En => 0,
+            Self::Zh => 1,
+            Self::Ru => 2,
+            Self::Es => 3,
+            Self::Fa => 4,
+            Self::Ar => 5,
         }
     }
 
@@ -904,6 +904,10 @@ mod tests {
         for (index, lang) in Lang::ALL.iter().enumerate() {
             assert_eq!(lang.index(), index);
         }
+        assert_eq!(
+            Lang::ALL.map(Lang::label),
+            ["English", "中文", "Русский", "Español", "فارسی", "العربية"]
+        );
     }
 
     #[test]

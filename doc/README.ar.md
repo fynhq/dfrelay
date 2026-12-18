@@ -7,7 +7,7 @@ DFRelay هو مدير وكيل (proxy) بواجهة طرفية (TUI) لنظام�
 **DFRelay ليس VPN ولا يوفّر TUN أو وكيلاً نظامياً أو واجهة رسومية/ويب أو تحكماً عن
 بُعد.**
 
-[English](../README.md) | [中文](README.zh.md) | [فارسی](README.fa.md) | [Русский](README.ru.md) | العربية | [Español](README.es.md)
+[English](../README.md) | [中文](README.zh.md) | [Русский](README.ru.md) | [Español](README.es.md) | [فارسی](README.fa.md) | العربية
 
 ## الميزات
 

@@ -7,7 +7,7 @@ DFRelay — менеджер прокси с терминальным интер
 **DFRelay не является VPN и не предоставляет TUN, системный прокси, GUI/веб-интерфейс
 или удалённое управление.**
 
-[English](../README.md) | [中文](README.zh.md) | [فارسی](README.fa.md) | Русский | [العربية](README.ar.md) | [Español](README.es.md)
+[English](../README.md) | [中文](README.zh.md) | Русский | [Español](README.es.md) | [فارسی](README.fa.md) | [العربية](README.ar.md)
 
 ## Возможности
 

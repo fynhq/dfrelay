@@ -6,7 +6,7 @@ DFRelay 是一个面向 Linux 与 macOS 的终端 TUI 代理管理器。它以�
 
 **DFRelay 不是 VPN，不提供 TUN、系统代理、GUI/Web 界面或远程控制。**
 
-[English](../README.md) | 中文 | [فارسی](README.fa.md) | [Русский](README.ru.md) | [العربية](README.ar.md) | [Español](README.es.md)
+[English](../README.md) | 中文 | [Русский](README.ru.md) | [Español](README.es.md) | [فارسی](README.fa.md) | [العربية](README.ar.md)
 
 ## 功能
 

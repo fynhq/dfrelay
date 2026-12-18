@@ -7,7 +7,7 @@ externo y expone por defecto un proxy mixto HTTP/SOCKS en loopback.
 **DFRelay no es una VPN y no ofrece TUN, proxy del sistema, interfaz gráfica/web ni
 control remoto.**
 
-[English](../README.md) | [中文](README.zh.md) | [فارسی](README.fa.md) | [Русский](README.ru.md) | [العربية](README.ar.md) | Español
+[English](../README.md) | [中文](README.zh.md) | [Русский](README.ru.md) | Español | [فارسی](README.fa.md) | [العربية](README.ar.md)
 
 ## Características
 

@@ -789,17 +789,17 @@ async fn language_key_opens_picker_and_enter_saves_selection() {
     app.handle_key(key(KeyCode::Char('L')));
     assert!(matches!(
         app.ui_state.overlay,
-        Some(Overlay::LanguagePicker { selected: 0 })
+        Some(Overlay::LanguagePicker { selected: 1 })
     ));
     app.handle_key(key(KeyCode::Char('j')));
     app.handle_key(key(KeyCode::Enter));
-    assert_eq!(app.config.language, Lang::En);
+    assert_eq!(app.config.language, Lang::Ru);
     assert!(app.ui_state.overlay.is_none());
 
     app.handle_key(key(KeyCode::Char('L')));
     app.handle_key(key(KeyCode::Esc));
     assert!(app.ui_state.overlay.is_none());
-    assert_eq!(app.config.language, Lang::En);
+    assert_eq!(app.config.language, Lang::Ru);
 }
 
 #[tokio::test]
@@ -808,7 +808,7 @@ async fn config_save_failure_keeps_the_in_memory_config() {
     let _ = std::fs::remove_file(&app.paths.config_file);
     std::fs::create_dir(&app.paths.config_file).unwrap();
     let language = app.config.language;
-    app.ui_state.overlay = Some(Overlay::LanguagePicker { selected: 1 });
+    app.ui_state.overlay = Some(Overlay::LanguagePicker { selected: 0 });
     app.apply_language_selection();
     assert_eq!(app.config.language, language);
     assert!(app.ui_state.last_error.is_some());

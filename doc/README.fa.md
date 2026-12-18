@@ -8,7 +8,7 @@ DFRelay یک مدیر پروکسی با رابط کاربری متنی (TUI) ب�
 **DFRelay یک VPN نیست و TUN، پروکسی سیستمی، رابط گرافیکی/وب یا کنترل از راه دور
 ارائه نمی‌دهد.**
 
-[English](../README.md) | [中文](README.zh.md) | فارسی | [Русский](README.ru.md) | [العربية](README.ar.md) | [Español](README.es.md)
+[English](../README.md) | [中文](README.zh.md) | [Русский](README.ru.md) | [Español](README.es.md) | فارسی | [العربية](README.ar.md)
 
 ## ویژگی‌ها
 
