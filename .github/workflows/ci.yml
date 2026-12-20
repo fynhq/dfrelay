@@ -89,6 +89,27 @@ jobs:
       - name: Check MSRV
         run: cargo check --locked --all-targets
 
+  # Compile-only check of the macOS-specific code paths (launchd control,
+  # process start-time verification) that the Linux test job never builds.
+  macos-check:
+    name: macOS check
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: macos-check
+
+      - name: Check macOS build
+        run: cargo check --locked --all-targets
+
   # Public-surface guard: reject private-document references, local environment
   # narration, verification trailers, and local paths in new commit messages
   # and tracked files. It scans only the new range, so historical content does
