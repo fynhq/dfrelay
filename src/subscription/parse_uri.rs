@@ -10,7 +10,7 @@ use super::outbound::{
     ensure_hysteria2_obfs, ensure_reality_public_key, ensure_reality_short_id,
     ensure_shadowsocks_method, ensure_supported_network, ensure_tuic_congestion,
     ensure_tuic_udp_relay_mode, ensure_uuid, ensure_vless_flow, ensure_vmess_security,
-    parse_port_ranges,
+    hysteria2_obfs_password, parse_port_ranges,
 };
 
 pub type UriParseOutput = (Vec<Node>, Vec<(String, String)>);
@@ -182,9 +182,10 @@ fn parse_vmess(uri: &str, source: &str) -> Result<Node, String> {
         .unwrap_or("tcp")
         .to_ascii_lowercase();
     ensure_supported_network(&network)?;
-    if string_field(object, "type")
-        .map(str::trim)
-        .is_some_and(|value| !value.is_empty() && !value.eq_ignore_ascii_case("none"))
+    if network == "tcp"
+        && string_field(object, "type")
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty() && !value.eq_ignore_ascii_case("none"))
     {
         return Err("vmess tcp header obfs is not supported".to_string());
     }
@@ -244,10 +245,11 @@ fn parse_vless(uri: &str, source: &str) -> Result<Node, String> {
         .unwrap_or("tcp")
         .to_ascii_lowercase();
     ensure_supported_network(&network)?;
-    if query
-        .get("headerType")
-        .map(|value| value.trim())
-        .is_some_and(|value| !value.is_empty() && !value.eq_ignore_ascii_case("none"))
+    if network == "tcp"
+        && query
+            .get("headerType")
+            .map(|value| value.trim())
+            .is_some_and(|value| !value.is_empty() && !value.eq_ignore_ascii_case("none"))
     {
         return Err("vless tcp header obfs is not supported".to_string());
     }
@@ -441,11 +443,11 @@ fn parse_hysteria2(uri: &str, source: &str) -> Result<Node, String> {
         outbound.insert("server_ports".into(), json!(server_ports));
     }
     if let Some(obfs) = obfs {
+        let obfs_password =
+            hysteria2_obfs_password(query.get("obfs-password").map(String::as_str))?;
         let mut obfs_value = Map::new();
         obfs_value.insert("type".into(), json!(obfs));
-        if let Some(password) = query.get("obfs-password") {
-            obfs_value.insert("password".into(), json!(password));
-        }
+        obfs_value.insert("password".into(), json!(obfs_password));
         outbound.insert("obfs".into(), Value::Object(obfs_value));
     }
     outbound.insert(
@@ -554,6 +556,10 @@ fn parse_http(uri: &str, source: &str) -> Result<Node, String> {
 
 fn parse_socks(uri: &str, source: &str) -> Result<Node, String> {
     let url = Url::parse(uri).map_err(|e| format!("invalid socks URI: {e}"))?;
+    let query = query_map(&url);
+    if bool_query(&query, "tls") {
+        return Err("socks5 over TLS is not supported".to_string());
+    }
     let server = normalize_host(url.host_str().ok_or("socks missing host")?);
     let port = port_or(url.port(), 1080)?;
     let mut outbound = Map::new();
@@ -1065,7 +1071,7 @@ mod tests {
         let trojan = parse_uri("trojan://pass@example.com:443?sni=example.com#t", "test").unwrap();
         assert_eq!(trojan.outbound.value()["type"], "trojan");
         let hy2 = parse_uri(
-            "hysteria2://pass@example.com:443?sni=example.com&obfs=salamander#h",
+            "hysteria2://pass@example.com:443?sni=example.com&obfs=salamander&obfs-password=secret#h",
             "test",
         )
         .unwrap();
@@ -1245,5 +1251,50 @@ mod tests {
 
         let node = parse_uri("ss://YWVzLTEyOC1nY206c2VjcmV0@example.com:443#", "test").unwrap();
         assert_eq!(node.name, "example.com:443");
+    }
+
+    #[test]
+    fn ws_links_ignore_stale_tcp_header_fields() {
+        let payload = serde_json::json!({
+            "add": "example.com", "port": "443",
+            "id": "11111111-1111-1111-1111-111111111111",
+            "net": "ws", "type": "http", "path": "/ws"
+        });
+        let node = parse_uri(
+            &format!("vmess://{}", STANDARD.encode(payload.to_string())),
+            "test",
+        )
+        .unwrap();
+        assert_eq!(node.protocol, "vmess");
+
+        let node = parse_uri(
+            "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=ws&headerType=http&path=%2Fws#v",
+            "test",
+        )
+        .unwrap();
+        assert_eq!(node.protocol, "vless");
+    }
+
+    #[test]
+    fn hysteria2_obfs_requires_a_password() {
+        let err = parse_uri(
+            "hysteria2://secret@example.com:443?obfs=salamander#h",
+            "test",
+        )
+        .unwrap_err();
+        assert!(err.contains("obfs-password"), "{err}");
+
+        let node = parse_uri(
+            "hysteria2://secret@example.com:443?obfs=salamander&obfs-password=xyz#h",
+            "test",
+        )
+        .unwrap();
+        assert_eq!(node.outbound.value()["obfs"]["password"], "xyz");
+    }
+
+    #[test]
+    fn socks_uri_with_tls_is_rejected() {
+        let err = parse_uri("socks5://user:pass@example.com:1080?tls=true#s", "test").unwrap_err();
+        assert!(err.contains("TLS"), "{err}");
     }
 }

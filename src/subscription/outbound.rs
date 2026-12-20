@@ -7,6 +7,30 @@ pub(super) fn ensure_supported_network(network: &str) -> Result<(), String> {
     }
 }
 
+// Raw sing-box JSON outbounds name transports after sing-box rather than Clash
+// (`ws`, `http`, `quic`, `grpc`, `httpupgrade`), so they need their own list.
+pub(super) fn ensure_singbox_transport_type(value: &str) -> Result<(), String> {
+    match value.to_ascii_lowercase().as_str() {
+        "ws" | "http" | "quic" | "grpc" | "httpupgrade" => Ok(()),
+        other => Err(format!("unsupported transport: {other}")),
+    }
+}
+
+pub(super) fn ensure_utls_fingerprint(value: &str) -> Result<(), String> {
+    if is_supported_fingerprint(value) || is_legacy_chrome_fingerprint(value) {
+        Ok(())
+    } else {
+        Err(format!("unsupported uTLS fingerprint: {value}"))
+    }
+}
+
+pub(super) fn hysteria2_obfs_password(value: Option<&str>) -> Result<String, String> {
+    value
+        .filter(|password| !password.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "hysteria2 obfs requires obfs-password".to_string())
+}
+
 pub(super) fn ensure_shadowsocks_method(method: &str) -> Result<(), String> {
     match method {
         "none"
@@ -219,4 +243,80 @@ pub(super) fn split_alpn_list(value: &str) -> Vec<String> {
         .filter(|item| !item.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn singbox_transport_types_use_the_singbox_names() {
+        for value in ["ws", "HTTP", "quic", "grpc", "httpupgrade"] {
+            assert!(ensure_singbox_transport_type(value).is_ok(), "{value}");
+        }
+        assert!(ensure_singbox_transport_type("kcp").is_err());
+        assert!(ensure_singbox_transport_type("tcp").is_err());
+    }
+
+    #[test]
+    fn utls_fingerprints_accept_supported_and_legacy_chrome_values() {
+        assert!(ensure_utls_fingerprint("chrome").is_ok());
+        assert!(ensure_utls_fingerprint("randomized").is_ok());
+        assert!(ensure_utls_fingerprint("chrome_psk").is_ok());
+        assert!(ensure_utls_fingerprint("not-a-fingerprint").is_err());
+    }
+
+    #[test]
+    fn hysteria2_obfs_requires_a_non_empty_password() {
+        assert_eq!(hysteria2_obfs_password(Some("secret")).unwrap(), "secret");
+        assert!(hysteria2_obfs_password(None).is_err());
+        assert!(hysteria2_obfs_password(Some("")).is_err());
+    }
+
+    #[test]
+    fn port_ranges_normalize_single_ports_and_enforce_the_limit() {
+        assert_eq!(
+            parse_port_ranges("443,8443-9000,1000:2000").unwrap(),
+            vec![
+                "443:443".to_string(),
+                "8443:9000".to_string(),
+                "1000:2000".to_string()
+            ]
+        );
+        assert!(parse_port_ranges("9000-8443").is_err());
+        assert!(parse_port_ranges("0").is_err());
+        let too_many: String = (1..=65)
+            .map(|port| port.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(parse_port_ranges(&too_many).is_err());
+    }
+
+    #[test]
+    fn reality_keys_accept_url_safe_and_standard_base64() {
+        use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+        use base64::Engine;
+        let key = [9u8; 32];
+        assert!(ensure_reality_public_key(&URL_SAFE_NO_PAD.encode(key)).is_ok());
+        assert!(ensure_reality_public_key(&STANDARD.encode(key)).is_ok());
+        assert!(ensure_reality_public_key("abc").is_err());
+    }
+
+    #[test]
+    fn reality_short_ids_must_be_even_hex_up_to_eight_bytes() {
+        assert!(ensure_reality_short_id("").is_ok());
+        assert!(ensure_reality_short_id("abcd").is_ok());
+        assert!(ensure_reality_short_id("0123456789abcdef").is_ok());
+        assert!(ensure_reality_short_id("abc").is_err());
+        assert!(ensure_reality_short_id("zz").is_err());
+        assert!(ensure_reality_short_id("0123456789abcdef00").is_err());
+    }
+
+    #[test]
+    fn alpn_lists_drop_empty_items() {
+        assert_eq!(
+            split_alpn_list(" h2, ,http/1.1 "),
+            vec!["h2".to_string(), "http/1.1".to_string()]
+        );
+    }
 }

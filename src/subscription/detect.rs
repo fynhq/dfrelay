@@ -3,14 +3,19 @@ use serde_json::Value;
 
 use super::model::Node;
 use super::outbound::{
-    ensure_hysteria2_obfs, ensure_shadowsocks_method, ensure_tuic_congestion,
-    ensure_tuic_udp_relay_mode, ensure_uuid, ensure_vless_flow, ensure_vmess_security,
+    ensure_hysteria2_obfs, ensure_reality_public_key, ensure_reality_short_id,
+    ensure_shadowsocks_method, ensure_singbox_transport_type, ensure_tuic_congestion,
+    ensure_tuic_udp_relay_mode, ensure_utls_fingerprint, ensure_uuid, ensure_vless_flow,
+    ensure_vmess_security, hysteria2_obfs_password,
 };
 use super::parse_clash::{parse_clash_proxies, parse_yaml_document};
 use super::parse_uri::{decode_base64_text, parse_uri_list};
 
 const MAX_YAML_ALIASES: usize = 0;
 
+// Heuristic text-level guard: counts `*` at YAML node starts before parsing.
+// It intentionally errs on the side of rejecting (fail-safe) for unusual block
+// scalar content that starts a line with `*`.
 fn count_yaml_aliases(text: &str) -> usize {
     let mut count = 0usize;
     let mut at_node_start = true;
@@ -96,6 +101,17 @@ fn looks_like_clash(text: &str) -> bool {
         .any(|line| line.trim_start().starts_with("proxies:"))
 }
 
+fn text_prefix(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
+}
+
 fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
     let needle = needle.as_bytes();
     haystack
@@ -141,10 +157,11 @@ pub fn detect_and_parse(body: &str, source: &str) -> Result<ParseOutcome, String
     if trimmed.is_empty() {
         return Err("empty subscription body".to_string());
     }
-    if trimmed
+    let prefix = text_prefix(trimmed, 1024);
+    if prefix
         .get(..9)
         .is_some_and(|head| head.eq_ignore_ascii_case("<!doctype"))
-        || contains_ascii_case_insensitive(trimmed, "<html")
+        || contains_ascii_case_insensitive(prefix, "<html")
     {
         return Err("subscription returned an HTML page; check URL or User-Agent".to_string());
     }
@@ -228,6 +245,11 @@ fn validate_sing_box_node(
             {
                 ensure_vmess_security(security)?;
             }
+            if let Some(alter_id) = object.get("alter_id") {
+                if alter_id.as_u64().is_none() {
+                    return Err(format!("{kind} alter_id must be a non-negative integer"));
+                }
+            }
         }
         "vless" => {
             ensure_uuid(require("uuid")?)?;
@@ -242,14 +264,17 @@ fn validate_sing_box_node(
         "trojan" | "hysteria2" | "anytls" => {
             require("password")?;
             if kind == "hysteria2" {
-                if let Some(obfs) = object
-                    .get("obfs")
-                    .and_then(Value::as_object)
-                    .and_then(|obfs| obfs.get("type"))
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-                {
-                    ensure_hysteria2_obfs(obfs)?;
+                if let Some(obfs) = object.get("obfs") {
+                    let obfs = obfs
+                        .as_object()
+                        .ok_or_else(|| format!("{kind} obfs must be an object"))?;
+                    let obfs_type = obfs
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| format!("{kind} obfs missing type"))?;
+                    ensure_hysteria2_obfs(obfs_type)?;
+                    hysteria2_obfs_password(obfs.get("password").and_then(Value::as_str))?;
                 }
             }
         }
@@ -306,6 +331,18 @@ fn validate_nested_fields(
                 require_non_empty_string(value, kind, "tls.alpn entry")?;
             }
         }
+        let mut utls_fingerprint = None;
+        if let Some(utls) = tls.get("utls") {
+            let utls = utls
+                .as_object()
+                .ok_or_else(|| format!("{kind} tls.utls must be an object"))?;
+            if let Some(fingerprint) = utls.get("fingerprint") {
+                let fingerprint =
+                    require_non_empty_string(fingerprint, kind, "tls.utls.fingerprint")?;
+                ensure_utls_fingerprint(fingerprint)?;
+                utls_fingerprint = Some(fingerprint);
+            }
+        }
         if let Some(reality) = tls.get("reality") {
             let reality = reality
                 .as_object()
@@ -313,17 +350,16 @@ fn validate_nested_fields(
             let public_key = reality
                 .get("public_key")
                 .ok_or_else(|| format!("{kind} tls.reality missing public_key"))?;
-            require_non_empty_string(public_key, kind, "tls.reality.public_key")?;
+            let public_key = require_non_empty_string(public_key, kind, "tls.reality.public_key")?;
+            ensure_reality_public_key(public_key)?;
             if let Some(short_id) = reality.get("short_id") {
-                require_string(short_id, kind, "tls.reality.short_id")?;
+                let short_id = require_string(short_id, kind, "tls.reality.short_id")?;
+                ensure_reality_short_id(short_id)?;
             }
-        }
-        if let Some(utls) = tls.get("utls") {
-            let utls = utls
-                .as_object()
-                .ok_or_else(|| format!("{kind} tls.utls must be an object"))?;
-            if let Some(fingerprint) = utls.get("fingerprint") {
-                require_non_empty_string(fingerprint, kind, "tls.utls.fingerprint")?;
+            if utls_fingerprint.is_none() {
+                return Err(format!(
+                    "{kind} tls.reality requires a supported utls fingerprint"
+                ));
             }
         }
     }
@@ -334,7 +370,8 @@ fn validate_nested_fields(
         let transport_type = transport
             .get("type")
             .ok_or_else(|| format!("{kind} transport missing type"))?;
-        require_non_empty_string(transport_type, kind, "transport.type")?;
+        let transport_type = require_non_empty_string(transport_type, kind, "transport.type")?;
+        ensure_singbox_transport_type(transport_type)?;
         for field in ["path", "service_name"] {
             if let Some(value) = transport.get(field) {
                 require_non_empty_string(value, kind, &format!("transport.{field}"))?;
@@ -369,12 +406,16 @@ fn validate_nested_fields(
     Ok(())
 }
 
-fn require_non_empty_string(value: &Value, kind: &str, field: &str) -> Result<(), String> {
+fn require_non_empty_string<'a>(
+    value: &'a Value,
+    kind: &str,
+    field: &str,
+) -> Result<&'a str, String> {
     let value = require_string(value, kind, field)?;
     if value.trim().is_empty() {
         return Err(format!("{kind} {field} must not be empty"));
     }
-    Ok(())
+    Ok(value)
 }
 
 fn require_string<'a>(value: &'a Value, kind: &str, field: &str) -> Result<&'a str, String> {
@@ -513,7 +554,7 @@ fn strip_detour(value: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::engine::general_purpose::STANDARD;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
     use base64::Engine;
 
     #[test]
@@ -831,5 +872,98 @@ mod tests {
         let body = "a: &a\n  x: 1\nb: *a\nurl: https://example.com/sub\n";
         let err = detect_and_parse(body, "test").unwrap_err();
         assert!(err.contains("aliasing"), "unexpected error: {err}");
+    }
+
+    // Heuristic scanner: block scalar content starting a line with `*` is
+    // rejected (fail-safe) rather than risk an alias DoS.
+    #[test]
+    fn alias_scanner_rejects_star_lines_in_block_scalars() {
+        let body = "proxies:\n  - name: a\n    type: ss\n    server: example.com\n    port: 443\n    cipher: aes-128-gcm\n    password: |\n      *literal\n";
+        let err = detect_and_parse(body, "test").unwrap_err();
+        assert!(err.contains("aliasing"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn html_marker_beyond_the_prefix_does_not_reject_the_body() {
+        let padding = "x".repeat(1100);
+        let body = format!("ss://YWVzLTEyOC1nY206c2VjcmV0@example.com:443#{padding}-<html>");
+        let outcome = detect_and_parse(&body, "test").unwrap();
+        assert_eq!(outcome.nodes.len(), 1);
+    }
+
+    #[test]
+    fn sing_box_json_rejects_unsupported_transport_and_fingerprint() {
+        let body = serde_json::json!({
+            "outbounds": [
+                { "type": "vless", "tag": "kcp", "server": "example.com", "server_port": 443,
+                  "uuid": "11111111-1111-1111-1111-111111111111",
+                  "transport": { "type": "kcp" } },
+                { "type": "vless", "tag": "fp", "server": "example.com", "server_port": 443,
+                  "uuid": "11111111-1111-1111-1111-111111111111",
+                  "tls": { "enabled": true, "utls": { "enabled": true, "fingerprint": "nope" } } },
+                { "type": "vless", "tag": "ok", "server": "example.com", "server_port": 443,
+                  "uuid": "11111111-1111-1111-1111-111111111111",
+                  "transport": { "type": "ws", "path": "/ws" } }
+            ]
+        })
+        .to_string();
+        let outcome = detect_and_parse(&body, "test").unwrap();
+        assert_eq!(outcome.nodes.len(), 1);
+        assert_eq!(outcome.nodes[0].name, "ok");
+        assert_eq!(outcome.unsupported.len(), 2);
+        assert!(outcome.unsupported[0].reason.contains("transport"));
+        assert!(outcome.unsupported[1].reason.contains("fingerprint"));
+    }
+
+    #[test]
+    fn sing_box_json_validates_reality_fields() {
+        let public_key = URL_SAFE_NO_PAD.encode([7u8; 32]);
+        let body = serde_json::json!({
+            "outbounds": [
+                { "type": "vless", "tag": "no-utls", "server": "example.com", "server_port": 443,
+                  "uuid": "11111111-1111-1111-1111-111111111111",
+                  "tls": { "enabled": true, "reality": { "enabled": true, "public_key": public_key } } },
+                { "type": "vless", "tag": "bad-key", "server": "example.com", "server_port": 443,
+                  "uuid": "11111111-1111-1111-1111-111111111111",
+                  "tls": { "enabled": true,
+                           "utls": { "enabled": true, "fingerprint": "chrome" },
+                           "reality": { "enabled": true, "public_key": "abc" } } },
+                { "type": "vless", "tag": "bad-sid", "server": "example.com", "server_port": 443,
+                  "uuid": "11111111-1111-1111-1111-111111111111",
+                  "tls": { "enabled": true,
+                           "utls": { "enabled": true, "fingerprint": "chrome" },
+                           "reality": { "enabled": true, "public_key": public_key, "short_id": "zz" } } },
+                { "type": "vless", "tag": "ok", "server": "example.com", "server_port": 443,
+                  "uuid": "11111111-1111-1111-1111-111111111111",
+                  "tls": { "enabled": true,
+                           "utls": { "enabled": true, "fingerprint": "chrome" },
+                           "reality": { "enabled": true, "public_key": public_key, "short_id": "abcd" } } }
+            ]
+        })
+        .to_string();
+        let outcome = detect_and_parse(&body, "test").unwrap();
+        assert_eq!(outcome.nodes.len(), 1);
+        assert_eq!(outcome.nodes[0].name, "ok");
+        assert_eq!(outcome.unsupported.len(), 3);
+        assert!(outcome.unsupported[0].reason.contains("utls"));
+        assert!(outcome.unsupported[1].reason.contains("public key"));
+        assert!(outcome.unsupported[2].reason.contains("short id"));
+    }
+
+    #[test]
+    fn sing_box_json_hysteria2_obfs_requires_password() {
+        let body = serde_json::json!({
+            "outbounds": [
+                { "type": "hysteria2", "tag": "no-pass", "server": "example.com", "server_port": 443,
+                  "password": "p", "obfs": { "type": "salamander" } },
+                { "type": "hysteria2", "tag": "ok", "server": "example.com", "server_port": 443,
+                  "password": "p", "obfs": { "type": "salamander", "password": "o" } }
+            ]
+        })
+        .to_string();
+        let outcome = detect_and_parse(&body, "test").unwrap();
+        assert_eq!(outcome.nodes.len(), 1);
+        assert_eq!(outcome.unsupported.len(), 1);
+        assert!(outcome.unsupported[0].reason.contains("obfs-password"));
     }
 }

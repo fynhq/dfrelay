@@ -56,6 +56,8 @@ pub enum FetchError {
     Empty,
     #[error("DNS resolution failed: {0}")]
     Resolve(String),
+    #[error("request timed out")]
+    Timeout,
     #[error("redirect to a non-public address is not allowed")]
     BlockedRedirect,
     #[error("redirect to a non-HTTPS URL is not allowed")]
@@ -77,7 +79,7 @@ impl FetchError {
     }
 
     fn allows_proxy_fallback(&self) -> bool {
-        matches!(self, Self::Request(_))
+        matches!(self, Self::Request(_) | Self::Resolve(_) | Self::Timeout)
     }
 }
 
@@ -120,9 +122,15 @@ async fn fetch_attempt(
     }
     let mut current = url::Url::parse(url).map_err(|_| FetchError::InvalidUrl)?;
     let initial_https = current.scheme() == "https";
+    let deadline = tokio::time::Instant::now() + options.timeout;
 
     // SECURITY: resolve once and pin IPs; validate every redirect hop against private ranges (SSRF/DNS rebinding).
+    // Through the local proxy the proxy resolves names, so no local lookup is made.
     for hop in 0..=MAX_REDIRECTS {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(FetchError::Timeout);
+        }
         if !redirect_scheme_allowed(initial_https, current.scheme()) {
             return if initial_https && current.scheme() == "http" {
                 Err(FetchError::InsecureRedirect)
@@ -137,12 +145,18 @@ async fn fetch_attempt(
         let addrs = match &host {
             Host::Ipv4(ip) => vec![SocketAddr::new(IpAddr::V4(*ip), port)],
             Host::Ipv6(ip) => vec![SocketAddr::new(IpAddr::V6(*ip), port)],
-            Host::Domain(domain) => resolve_host(domain, port).await?,
+            Host::Domain(domain) => {
+                if via_proxy {
+                    Vec::new()
+                } else {
+                    resolve_host(domain, port, remaining).await?
+                }
+            }
         };
-        if hop > 0 && addrs.iter().any(|addr| is_blocked_target(&addr.ip())) {
+        if hop > 0 && !via_proxy && addrs.iter().any(|addr| is_blocked_target(&addr.ip())) {
             return Err(FetchError::BlockedRedirect);
         }
-        let response = fetch_hop(&current, options, host, &addrs, via_proxy).await?;
+        let response = fetch_hop(&current, options, host, &addrs, via_proxy, remaining).await?;
         if response.status().is_redirection() {
             let retry_after_secs = retry_after_secs(response.headers());
             if hop == MAX_REDIRECTS {
@@ -181,10 +195,11 @@ async fn fetch_hop(
     host: Host<&str>,
     addrs: &[SocketAddr],
     via_proxy: bool,
+    timeout: Duration,
 ) -> Result<reqwest::Response, FetchError> {
     let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(options.timeout)
+        .timeout(timeout)
         .user_agent(&options.user_agent);
     if via_proxy {
         let fallback = options
@@ -201,7 +216,9 @@ async fn fetch_hop(
         builder = builder.no_proxy();
     }
     if let Host::Domain(domain) = host {
-        builder = builder.resolve_to_addrs(domain, addrs);
+        if !addrs.is_empty() {
+            builder = builder.resolve_to_addrs(domain, addrs);
+        }
     }
     let client = builder.build()?;
     client
@@ -215,8 +232,54 @@ fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .map(|value| value.min(MAX_RETRY_AFTER_SECS))
+        .and_then(|raw| {
+            let value = raw.trim();
+            if let Ok(seconds) = value.parse::<u64>() {
+                return Some(seconds.min(MAX_RETRY_AFTER_SECS));
+            }
+            http_date_secs_until(value).map(|seconds| seconds.min(MAX_RETRY_AFTER_SECS))
+        })
+}
+
+fn http_date_secs_until(value: &str) -> Option<u64> {
+    let day: i64 = value.get(5..7)?.parse().ok()?;
+    let month = i64::from(month_number(value.get(8..11)?)?);
+    let year: i64 = value.get(12..16)?.parse().ok()?;
+    let hour: i64 = value.get(17..19)?.parse().ok()?;
+    let minute: i64 = value.get(20..22)?.parse().ok()?;
+    let second: i64 = value.get(23..25)?.parse().ok()?;
+    if !(1..=31).contains(&day)
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let timestamp = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60 + second)?;
+    let now = jiff::Timestamp::now().as_second();
+    Some(timestamp.saturating_sub(now).max(0) as u64)
+}
+
+// Howard Hinnant's days_from_civil: proleptic Gregorian days since 1970-01-01.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn month_number(month: &str) -> Option<i8> {
+    [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|name| name.eq_ignore_ascii_case(month))
+    .map(|index| index as i8 + 1)
 }
 
 async fn read_body(
@@ -275,11 +338,18 @@ fn redact_request_error(err: reqwest::Error) -> FetchError {
     FetchError::Request(err.without_url())
 }
 
-async fn resolve_host(host: &str, port: u16) -> Result<Vec<SocketAddr>, FetchError> {
-    let lookup = tokio::time::timeout(RESOLVE_TIMEOUT, tokio::net::lookup_host((host, port)))
-        .await
-        .map_err(|_| FetchError::Resolve(format!("{host}: timeout")))?
-        .map_err(|err| FetchError::Resolve(format!("{host}: {err}")))?;
+async fn resolve_host(
+    host: &str,
+    port: u16,
+    budget: Duration,
+) -> Result<Vec<SocketAddr>, FetchError> {
+    let lookup = tokio::time::timeout(
+        budget.min(RESOLVE_TIMEOUT),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| FetchError::Resolve(format!("{host}: timeout")))?
+    .map_err(|err| FetchError::Resolve(format!("{host}: {err}")))?;
     let addrs: Vec<SocketAddr> = lookup.collect();
     if addrs.is_empty() {
         return Err(FetchError::Resolve(format!("{host}: no address")));
@@ -316,9 +386,16 @@ mod tests {
         };
         let url = url::Url::parse("http://example.com/sub").unwrap();
         let addrs = [SocketAddr::from(([192, 0, 2, 1], 80))];
-        let response = fetch_hop(&url, &options, Host::Domain("example.com"), &addrs, true)
-            .await
-            .unwrap();
+        let response = fetch_hop(
+            &url,
+            &options,
+            Host::Domain("example.com"),
+            &addrs,
+            true,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
         assert_eq!(response.status().as_u16(), 200);
         server.await.unwrap();
     }
@@ -352,12 +429,98 @@ mod tests {
         let addrs = [SocketAddr::from(([192, 0, 2, 1], 443))];
         let _ = tokio::time::timeout(
             Duration::from_secs(3),
-            fetch_hop(&url, &options, Host::Domain("example.com"), &addrs, true),
+            fetch_hop(
+                &url,
+                &options,
+                Host::Domain("example.com"),
+                &addrs,
+                true,
+                Duration::from_secs(30),
+            ),
         )
         .await;
         let request = request_rx.await.expect("proxy request");
         assert!(request.starts_with("CONNECT example.com:443 "), "{request}");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn proxy_hop_connects_by_domain_without_local_addresses() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (request_tx, request_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 4096];
+            let read = tokio::io::AsyncReadExt::read(&mut stream, &mut buffer)
+                .await
+                .unwrap();
+            let _ = request_tx.send(String::from_utf8_lossy(&buffer[..read]).into_owned());
+            let _ = tokio::io::AsyncWriteExt::write_all(
+                &mut stream,
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await;
+        });
+        let options = FetchOptions {
+            proxy_fallback: Some(ProxyFallback { port, auth: None }),
+            ..FetchOptions::default()
+        };
+        let url = url::Url::parse("https://example.com/sub").unwrap();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            fetch_hop(
+                &url,
+                &options,
+                Host::Domain("example.com"),
+                &[],
+                true,
+                Duration::from_secs(30),
+            ),
+        )
+        .await;
+        let request = request_rx.await.expect("proxy request");
+        assert!(request.starts_with("CONNECT example.com:443 "), "{request}");
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn proxy_fallback_covers_transport_dns_and_timeout_failures() {
+        assert!(FetchError::Resolve("host: timeout".to_string()).allows_proxy_fallback());
+        assert!(FetchError::Timeout.allows_proxy_fallback());
+        assert!(!FetchError::Http {
+            status: 404,
+            retry_after_secs: None
+        }
+        .allows_proxy_fallback());
+        assert!(!FetchError::TooLarge.allows_proxy_fallback());
+    }
+
+    #[tokio::test]
+    async fn stalling_server_is_bounded_by_the_request_timeout() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let options = FetchOptions {
+            timeout: Duration::from_millis(200),
+            ..FetchOptions::default()
+        };
+        let started = std::time::Instant::now();
+        let err = fetch_attempt(&format!("http://127.0.0.1:{port}/sub"), &options, false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, FetchError::Request(_) | FetchError::Timeout),
+            "{err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
@@ -373,6 +536,32 @@ mod tests {
             reqwest::header::HeaderValue::from_static("9999999"),
         );
         assert_eq!(retry_after_secs(&headers), Some(MAX_RETRY_AFTER_SECS));
+    }
+
+    #[test]
+    fn parses_retry_after_http_dates() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static("Sun, 06 Nov 2094 08:49:37 GMT"),
+        );
+        assert_eq!(retry_after_secs(&headers), Some(MAX_RETRY_AFTER_SECS));
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static("Sun, 06 Nov 1994 08:49:37 GMT"),
+        );
+        assert_eq!(retry_after_secs(&headers), Some(0));
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static("not a date"),
+        );
+        assert_eq!(retry_after_secs(&headers), None);
+    }
+
+    #[test]
+    fn civil_day_conversion_matches_known_dates() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2000, 1, 1), 10_957);
     }
 
     #[tokio::test]

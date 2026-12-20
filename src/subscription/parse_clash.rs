@@ -6,7 +6,7 @@ use super::outbound::{
     ensure_hysteria2_obfs, ensure_reality_public_key, ensure_reality_short_id,
     ensure_shadowsocks_method, ensure_supported_network, ensure_tuic_congestion,
     ensure_tuic_udp_relay_mode, ensure_uuid, ensure_vless_flow, ensure_vmess_security,
-    parse_port_ranges,
+    hysteria2_obfs_password, parse_port_ranges,
 };
 use crate::config::is_go_duration;
 
@@ -223,11 +223,10 @@ fn parse_proxy(proxy: &Mapping, source: &str) -> Result<Node, String> {
             value.insert("password".into(), json!(password));
             if let Some(obfs) = yaml_str(proxy, "obfs").filter(|value| !value.is_empty()) {
                 ensure_hysteria2_obfs(obfs)?;
+                let password = hysteria2_obfs_password(yaml_str(proxy, "obfs-password"))?;
                 let mut obfs_value = Map::new();
                 obfs_value.insert("type".into(), json!(obfs));
-                if let Some(password) = yaml_str(proxy, "obfs-password") {
-                    obfs_value.insert("password".into(), json!(password));
-                }
+                obfs_value.insert("password".into(), json!(password));
                 value.insert("obfs".into(), Value::Object(obfs_value));
             }
             if let Some(ports) = yaml_str(proxy, "ports").filter(|value| !value.is_empty()) {
@@ -276,6 +275,9 @@ fn parse_proxy(proxy: &Mapping, source: &str) -> Result<Node, String> {
             ("http", Value::Object(value))
         }
         "socks5" | "socks" => {
+            if tls_enabled(proxy) {
+                return Err("socks5 over TLS is not supported".to_string());
+            }
             let mut value = Map::new();
             value.insert("type".into(), json!("socks"));
             value.insert("server".into(), json!(server));
@@ -976,5 +978,44 @@ proxies:
         assert_eq!(outbound["server_ports"][0], "443:443");
         assert_eq!(outbound["server_ports"][1], "8443:9000");
         assert_eq!(outbound["hop_interval"], "15s");
+    }
+
+    #[test]
+    fn clash_hysteria2_obfs_requires_a_password() {
+        let yaml = r#"
+proxies:
+  - name: h
+    type: hysteria2
+    server: example.com
+    port: 443
+    password: secret
+    obfs: salamander
+"#;
+        let (nodes, unsupported) = parse_clash(yaml, "test").unwrap();
+        assert!(nodes.is_empty());
+        assert_eq!(unsupported.len(), 1);
+        assert!(
+            unsupported[0].1.contains("obfs-password"),
+            "{:?}",
+            unsupported
+        );
+    }
+
+    #[test]
+    fn clash_socks5_with_tls_is_rejected() {
+        let yaml = r#"
+proxies:
+  - name: s
+    type: socks5
+    server: example.com
+    port: 1080
+    tls: true
+    username: user
+    password: pass
+"#;
+        let (nodes, unsupported) = parse_clash(yaml, "test").unwrap();
+        assert!(nodes.is_empty());
+        assert_eq!(unsupported.len(), 1);
+        assert!(unsupported[0].1.contains("TLS"), "{:?}", unsupported);
     }
 }

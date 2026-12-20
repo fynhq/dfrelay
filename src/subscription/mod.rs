@@ -195,6 +195,7 @@ fn fetch_error_kind(err: &FetchError) -> SubscriptionErrorKind {
             _ => SubscriptionErrorKind::Other,
         },
         FetchError::Resolve(_) => SubscriptionErrorKind::Dns,
+        FetchError::Timeout => SubscriptionErrorKind::Network,
         FetchError::Request(_) | FetchError::Fallback { .. } => SubscriptionErrorKind::Network,
         FetchError::BlockedRedirect | FetchError::InsecureRedirect => {
             SubscriptionErrorKind::Redirect
@@ -465,5 +466,75 @@ mod tests {
         );
         assert_eq!(failed.nodes[0].source, "renamed");
         assert_eq!(failed.nodes[0].tag, previous.nodes[0].tag);
+    }
+
+    async fn serve_subscription(body: Vec<u8>, requests: usize) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..requests {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buffer = [0u8; 2048];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buffer).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, header.as_bytes()).await;
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, &body).await;
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn refresh_all_preserves_order_and_isolates_failures() {
+        let body = b"ss://YWVzLTEyOC1nY206c2VjcmV0@example.com:443#a".to_vec();
+        let addr = serve_subscription(body, 6).await;
+        let mut configs: Vec<SubscriptionConfig> = (0..6)
+            .map(|index| SubscriptionConfig {
+                id: format!("s{index}"),
+                name: format!("n{index}"),
+                url: format!("http://{addr}/sub{index}"),
+                enabled: true,
+            })
+            .collect();
+        configs.push(SubscriptionConfig {
+            id: "bad".to_string(),
+            name: "bad".to_string(),
+            url: "http://127.0.0.1:1/none".to_string(),
+            enabled: true,
+        });
+        let runtimes = refresh_all(&configs, &FetchOptions::default(), &[]).await;
+        assert_eq!(runtimes.len(), configs.len());
+        for (index, runtime) in runtimes.iter().enumerate().take(6) {
+            assert_eq!(runtime.config.id, format!("s{index}"));
+            assert_eq!(runtime.nodes.len(), 1);
+            assert!(runtime.error.is_none(), "{:?}", runtime.error);
+        }
+        let bad = &runtimes[6];
+        assert_eq!(bad.config.id, "bad");
+        assert!(bad.nodes.is_empty());
+        assert!(bad.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn refresh_all_keeps_previous_nodes_for_a_failed_source() {
+        let config = SubscriptionConfig {
+            id: "id".to_string(),
+            name: "test".to_string(),
+            url: "http://127.0.0.1:1/none".to_string(),
+            enabled: true,
+        };
+        let previous = vec![runtime(vec![node("A", "same")])];
+        let runtimes = refresh_all(&[config], &FetchOptions::default(), &previous).await;
+        assert_eq!(runtimes.len(), 1);
+        assert!(runtimes[0].stale);
+        assert_eq!(runtimes[0].nodes.len(), 1);
+        assert!(runtimes[0].error.is_some());
     }
 }
