@@ -55,6 +55,7 @@ async fn attach_client(app: &mut App, id: u64, viewer: bool) -> mpsc::UnboundedR
         viewer,
         tx,
         accept,
+        revoked: Arc::new(AtomicBool::new(false)),
     })
     .await;
     assert!(accept_rx.await.expect("client acceptance result"));
@@ -2583,6 +2584,7 @@ async fn selector_updates_are_serialized_and_stale_requests_are_dropped() {
 #[tokio::test]
 async fn pasted_text_is_inserted_into_the_active_form_and_sanitized() {
     let (mut app, _dir) = test_app().await;
+    let _rx = attach_client(&mut app, 1, true).await;
     app.ui_state.overlay = Some(Overlay::Edit(EditForm::Subscription(
         SubscriptionForm::new(),
     )));
@@ -2834,6 +2836,33 @@ async fn pending_apply_is_kept_while_a_restart_is_in_progress() {
         .as_ref()
         .expect("pending apply survives an in-flight restart");
     assert_eq!(pending.since, since);
+}
+
+#[tokio::test]
+async fn detached_viewer_input_is_ignored() {
+    let (mut app, _dir) = test_app().await;
+    let _rx = attach_client(&mut app, 1, true).await;
+    app.handle_event(AppEvent::Key(key(KeyCode::Char('L'))))
+        .await;
+    assert!(matches!(
+        app.ui_state.overlay,
+        Some(Overlay::LanguagePicker { .. })
+    ));
+    app.close_overlay();
+    app.detach_clients();
+    assert!(!app.has_viewer());
+
+    app.handle_event(AppEvent::Key(key(KeyCode::Char('L'))))
+        .await;
+    assert!(app.ui_state.overlay.is_none());
+
+    app.ui_state.overlay = Some(Overlay::Edit(EditForm::Subscription(
+        SubscriptionForm::new(),
+    )));
+    app.handle_event(AppEvent::Paste("https://example.com/sub".to_string()))
+        .await;
+    let form = app.subscription_form().expect("subscription form");
+    assert!(form.url.value.is_empty());
 }
 
 #[tokio::test]
@@ -3966,6 +3995,7 @@ async fn publish_view_skips_identical_frames() {
         viewer: true,
         tx,
         accept,
+        revoked: Arc::new(AtomicBool::new(false)),
     })
     .await;
     assert!(accept_rx.await.unwrap());

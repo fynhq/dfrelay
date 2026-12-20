@@ -1,7 +1,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,7 +27,7 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_LINE_BYTES: usize = 1024 * 1024;
-const MAX_PASTE_BYTES: usize = 64 * 1024;
+pub const MAX_PASTE_BYTES: usize = 64 * 1024;
 const MAX_INBOUND_MESSAGES_PER_SECOND: usize = 120;
 const MAX_TOTAL_INBOUND_MESSAGES_PER_SECOND: usize = 240;
 
@@ -354,6 +354,7 @@ async fn handle_client(
         _ => return,
     };
     let (client_tx, control_rx, view_rx) = ClientTx::new();
+    let revoked = Arc::new(AtomicBool::new(false));
     let write_events = events_tx.clone();
     tokio::spawn(async move {
         if crate::guard::CatchUnwind::new(write_client(
@@ -376,6 +377,7 @@ async fn handle_client(
             viewer,
             tx: client_tx,
             accept: accept_tx,
+            revoked: revoked.clone(),
         })
         .await
         .is_err()
@@ -394,6 +396,9 @@ async fn handle_client(
     let mut control_count = 0usize;
     let mut total_count = 0usize;
     loop {
+        if revoked.load(Ordering::Relaxed) {
+            break;
+        }
         if viewer && pressure.should_defer_input() {
             tokio::time::sleep(INPUT_BACKPRESSURE_DELAY).await;
             continue;
@@ -414,20 +419,28 @@ async fn handle_client(
         let Ok(Some(line)) = next else {
             break;
         };
+        // SECURITY: a detached or replaced viewer connection must not keep
+        // injecting input even if it keeps the socket open.
+        if revoked.load(Ordering::Relaxed) {
+            break;
+        }
         if rate_window.elapsed() >= Duration::from_secs(1) {
             rate_window = std::time::Instant::now();
             input_count = 0;
             control_count = 0;
             total_count = 0;
         }
-        if total_count >= MAX_TOTAL_INBOUND_MESSAGES_PER_SECOND {
-            continue;
-        }
-        total_count += 1;
         let Ok(message) = serde_json::from_str::<ClientMsg>(&line) else {
             continue;
         };
-        let counter = match rate_bucket(&message) {
+        let bucket = rate_bucket(&message);
+        if matches!(bucket, RateBucket::Input) {
+            if total_count >= MAX_TOTAL_INBOUND_MESSAGES_PER_SECOND {
+                continue;
+            }
+            total_count += 1;
+        }
+        let counter = match bucket {
             RateBucket::Input => &mut input_count,
             RateBucket::Control => &mut control_count,
         };
@@ -705,8 +718,13 @@ async fn read_control_response<T>(
     closed_message: &'static str,
     mut select: impl FnMut(ServerMsg) -> Option<T>,
 ) -> io::Result<T> {
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        let line = read_control_line(lines, timeout, timeout_message, closed_message).await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, timeout_message));
+        }
+        let line = read_control_line(lines, remaining, timeout_message, closed_message).await?;
         match serde_json::from_str::<ServerMsg>(&line) {
             Ok(ServerMsg::Incompatible { expected, got }) => {
                 return Err(incompatible_error(expected, got));
@@ -1147,6 +1165,7 @@ mod tests {
                 viewer,
                 tx,
                 accept,
+                ..
             } => {
                 assert!(viewer);
                 (id, tx, accept)
@@ -1296,6 +1315,77 @@ mod tests {
         match next_event(&mut events).await {
             AppEvent::ClientDetached(detached) => assert_eq!(detached, id),
             _ => panic!("expected ClientDetached"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn revoked_viewer_stops_forwarding_input() {
+        let (_dir, path, mut events) = test_listener().await;
+        let stream = UnixStream::connect(&path).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let _lines = BufReader::new(read).lines();
+        hello(&mut write, true, PROTOCOL_VERSION).await;
+        let (id, _tx, accept, revoked) = match next_event(&mut events).await {
+            AppEvent::ClientAttached {
+                id,
+                tx,
+                accept,
+                revoked,
+                ..
+            } => (id, tx, accept, revoked),
+            _ => panic!("expected ClientAttached"),
+        };
+        accept.send(true).unwrap();
+        revoked.store(true, Ordering::Relaxed);
+        send(
+            &mut write,
+            &ClientMsg::Key {
+                code: InputCode::Char('j'),
+                ctrl: false,
+                alt: false,
+            },
+        )
+        .await
+        .unwrap();
+        match next_event(&mut events).await {
+            AppEvent::ClientDetached(detached) => assert_eq!(detached, id),
+            AppEvent::Key(_) => panic!("revoked viewer input must not be forwarded"),
+            _ => panic!("expected ClientDetached"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn control_messages_survive_input_rate_limiting() {
+        let (_dir, path, mut events) = test_listener().await;
+        let stream = UnixStream::connect(&path).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let _lines = BufReader::new(read).lines();
+        hello(&mut write, false, PROTOCOL_VERSION).await;
+        let (_id, _tx, accept) = match next_event(&mut events).await {
+            AppEvent::ClientAttached { id, tx, accept, .. } => (id, tx, accept),
+            _ => panic!("expected ClientAttached"),
+        };
+        accept.send(true).unwrap();
+        let key = serde_json::to_string(&ClientMsg::Key {
+            code: InputCode::Char('j'),
+            ctrl: false,
+            alt: false,
+        })
+        .unwrap();
+        let mut batch = String::new();
+        for _ in 0..(MAX_TOTAL_INBOUND_MESSAGES_PER_SECOND + 5) {
+            batch.push_str(&key);
+            batch.push('\n');
+        }
+        batch.push_str(&serde_json::to_string(&ClientMsg::Status).unwrap());
+        batch.push('\n');
+        write.write_all(batch.as_bytes()).await.unwrap();
+        loop {
+            if let AppEvent::StatusRequest { .. } = next_event(&mut events).await {
+                break;
+            }
         }
     }
 

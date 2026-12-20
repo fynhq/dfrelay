@@ -382,6 +382,9 @@ impl App {
 
     pub(super) fn detach_clients(&mut self) {
         self.broadcast(ServerMsg::Detach);
+        for client in self.clients.values().filter(|client| client.viewer) {
+            client.revoked.store(true, Ordering::Relaxed);
+        }
         self.clients.retain(|_, client| !client.viewer);
         self.metrics_state
             .viewer_active

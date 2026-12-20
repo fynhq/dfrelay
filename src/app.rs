@@ -382,6 +382,7 @@ pub enum AppEvent {
         viewer: bool,
         tx: ipc::ClientTx,
         accept: tokio::sync::oneshot::Sender<bool>,
+        revoked: Arc<AtomicBool>,
     },
     ClientDetached(u64),
     StartProxyRequest {
@@ -400,6 +401,7 @@ pub enum AppEvent {
 struct ClientHandle {
     viewer: bool,
     tx: ipc::ClientTx,
+    revoked: Arc<AtomicBool>,
 }
 
 pub struct App {
@@ -529,7 +531,6 @@ impl App {
             .map_err(|err| err.to_string())?;
         self.config = config;
         if subscriptions_changed {
-            self.subscription_state.apply_retry_at = None;
             self.prune_last_good_sources();
         }
         Ok(())
@@ -790,11 +791,15 @@ impl App {
     async fn handle_event(&mut self, event: AppEvent) {
         match event {
             AppEvent::Key(key) => {
-                self.handle_key(key);
-                self.remember_cursor();
+                if self.has_viewer() {
+                    self.handle_key(key);
+                    self.remember_cursor();
+                }
             }
             AppEvent::Paste(text) => {
-                self.handle_paste(text);
+                if self.has_viewer() {
+                    self.handle_paste(text);
+                }
             }
             AppEvent::BackgroundPanic { task, message } => {
                 self.on_background_panic(task, message);
@@ -978,16 +983,27 @@ impl App {
                 viewer,
                 tx,
                 accept,
+                revoked,
             } => {
                 if self.clients.len() >= MAX_CLIENTS
                     || (viewer && self.clients.values().any(|client| client.viewer))
                 {
+                    revoked.store(true, Ordering::Relaxed);
                     let _ = tx.try_send(ServerMsg::Busy);
                     let _ = accept.send(false);
                 } else {
-                    self.clients.insert(id, ClientHandle { viewer, tx });
+                    self.clients.insert(
+                        id,
+                        ClientHandle {
+                            viewer,
+                            tx,
+                            revoked,
+                        },
+                    );
                     if accept.send(true).is_err() {
-                        self.clients.remove(&id);
+                        if let Some(client) = self.clients.remove(&id) {
+                            client.revoked.store(true, Ordering::Relaxed);
+                        }
                         return;
                     }
                     if viewer {
@@ -1007,6 +1023,7 @@ impl App {
             AppEvent::ClientDetached(id) => {
                 self.selection_state.pending_start.remove(&id);
                 if let Some(client) = self.clients.remove(&id) {
+                    client.revoked.store(true, Ordering::Relaxed);
                     if client.viewer {
                         self.metrics_state
                             .viewer_active

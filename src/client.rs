@@ -28,15 +28,39 @@ use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 use crate::i18n::Lang;
-use crate::ipc::{ClientMsg, InputCode, ServerMsg, PROTOCOL_VERSION};
+use crate::ipc::{ClientMsg, InputCode, ServerMsg, MAX_PASTE_BYTES, PROTOCOL_VERSION};
 use crate::state::{Page, ProxyStatus};
 use crate::theme::Palette;
 use crate::view::View;
+
+const LOCAL_QUIT_WINDOW: Duration = Duration::from_secs(2);
 
 enum InputEvent {
     Key(ClientMsg),
     Paste(String),
     Resize,
+}
+
+fn is_ctrl_c(message: &ClientMsg) -> bool {
+    matches!(
+        message,
+        ClientMsg::Key {
+            code: InputCode::Char('c'),
+            ctrl: true,
+            ..
+        }
+    )
+}
+
+fn clamp_paste(text: String) -> String {
+    if text.len() <= MAX_PASTE_BYTES {
+        return text;
+    }
+    let mut end = MAX_PASTE_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
 }
 
 pub async fn run(socket: PathBuf, lang: Lang) -> anyhow::Result<()> {
@@ -81,6 +105,7 @@ pub async fn run(socket: PathBuf, lang: Lang) -> anyhow::Result<()> {
         let mut animation_period: Option<Duration> = None;
         let mut animation_deadline: Option<Instant> = None;
         let mut needs_draw = true;
+        let mut last_ctrl_c: Option<Instant> = None;
 
         loop {
             if needs_draw {
@@ -197,10 +222,22 @@ pub async fn run(socket: PathBuf, lang: Lang) -> anyhow::Result<()> {
                 Some(message) = in_rx.recv() => {
                     match message {
                         InputEvent::Key(message) => {
+                            // Raw mode suppresses terminal SIGINT; a second Ctrl-C
+                            // exits locally when the daemon stops answering.
+                            if is_ctrl_c(&message)
+                                && last_ctrl_c
+                                    .is_some_and(|at| at.elapsed() <= LOCAL_QUIT_WINDOW)
+                            {
+                                note = Some(lang.text().msg_detached);
+                                break;
+                            }
+                            last_ctrl_c = is_ctrl_c(&message).then(Instant::now);
                             let _ = out_tx.send(message);
                         }
                         InputEvent::Paste(text) => {
-                            let _ = out_tx.send(ClientMsg::Paste { text });
+                            let _ = out_tx.send(ClientMsg::Paste {
+                                text: clamp_paste(text),
+                            });
                         }
                         InputEvent::Resize => needs_draw = true,
                     }
@@ -346,4 +383,42 @@ fn render_connecting(frame: &mut Frame, lang: Lang) {
         Paragraph::new(lines).alignment(Alignment::Center),
         chunks[1],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctrl_key(code: InputCode, ctrl: bool) -> ClientMsg {
+        ClientMsg::Key {
+            code,
+            ctrl,
+            alt: false,
+        }
+    }
+
+    #[test]
+    fn paste_within_the_limit_is_unchanged() {
+        let text = "x".repeat(MAX_PASTE_BYTES);
+        assert_eq!(clamp_paste(text.clone()), text);
+    }
+
+    #[test]
+    fn oversized_paste_is_truncated_on_a_char_boundary() {
+        let mut text = "a".repeat(MAX_PASTE_BYTES - 1);
+        text.push('香');
+        text.push_str("tail");
+        let clamped = clamp_paste(text);
+        assert!(clamped.len() <= MAX_PASTE_BYTES);
+        assert_eq!(clamped.len(), MAX_PASTE_BYTES - 1);
+        assert!(clamped.chars().all(|ch| ch == 'a'));
+    }
+
+    #[test]
+    fn only_ctrl_c_counts_for_the_local_quit_shortcut() {
+        assert!(is_ctrl_c(&ctrl_key(InputCode::Char('c'), true)));
+        assert!(!is_ctrl_c(&ctrl_key(InputCode::Char('c'), false)));
+        assert!(!is_ctrl_c(&ctrl_key(InputCode::Char('x'), true)));
+        assert!(!is_ctrl_c(&ClientMsg::Status));
+    }
 }
