@@ -529,6 +529,7 @@ impl App {
             .map_err(|err| err.to_string())?;
         self.config = config;
         if subscriptions_changed {
+            self.subscription_state.apply_retry_at = None;
             self.prune_last_good_sources();
         }
         Ok(())

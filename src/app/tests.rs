@@ -2680,14 +2680,18 @@ async fn invalidating_health_tasks_aborts_the_recovery_task() {
 }
 
 #[tokio::test]
-async fn preflight_failure_restores_a_pending_subscription_apply() {
+async fn preflight_failure_keeps_the_pending_apply_and_sets_a_cooldown() {
     let (mut app, _dir) = test_app().await;
     app.metrics_state.nodes = vec![tagged_node("A", "n1"), tagged_node("B", "n2")];
     set_runtime_topology(&mut app, &["n1"], &["n1"]);
     app.proxy_runtime.status = ProxyStatus::Running;
     app.note_subscription_apply();
-    assert!(app.subscription_state.pending_refresh_apply.is_some());
-    app.subscription_state.pending_refresh_apply = None;
+    let since = Instant::now() - Duration::from_secs(120);
+    app.subscription_state
+        .pending_refresh_apply
+        .as_mut()
+        .expect("pending apply")
+        .since = since;
 
     app.proxy_runtime.restart_phase = RestartPhase::Preflight {
         id: 7,
@@ -2697,8 +2701,139 @@ async fn preflight_failure_restores_a_pending_subscription_apply() {
     let plan = app.current_start_plan();
     app.finish_restart_after_preflight(7, plan, Err("check failed".to_string()));
 
-    assert!(app.subscription_state.pending_refresh_apply.is_some());
+    let pending = app
+        .subscription_state
+        .pending_refresh_apply
+        .as_ref()
+        .expect("pending apply restored");
+    assert_eq!(pending.since, since);
+    assert!(app.subscription_state.apply_retry_at.is_some());
     assert!(!app.proxy_runtime.restart_phase.in_progress());
+
+    app.proxy_runtime.proxy = Some(test_running_proxy(1));
+    app.health.last_connections_at = Some(Instant::now());
+    app.health.last_proxies_at = Some(Instant::now());
+    app.metrics_state.idle_since = Some(Instant::now() - Duration::from_secs(60));
+    app.maybe_apply_subscription_changes();
+    assert!(
+        !app.proxy_runtime.restart_phase.in_progress(),
+        "cooldown must block immediate preflight retries"
+    );
+
+    app.subscription_state.apply_retry_at = Some(Instant::now() - Duration::from_secs(1));
+    app.maybe_apply_subscription_changes();
+    assert!(matches!(
+        app.proxy_runtime.restart_phase,
+        RestartPhase::Preflight { .. }
+    ));
+    assert!(
+        app.subscription_state.pending_refresh_apply.is_some(),
+        "pending stays until the restart reconciles it"
+    );
+}
+
+#[tokio::test]
+async fn reconcile_keeps_the_original_pending_since() {
+    let (mut app, _dir) = test_app().await;
+    app.metrics_state.nodes = vec![tagged_node("A", "n1"), tagged_node("B", "n2")];
+    set_latest_subscription_nodes(
+        &mut app,
+        vec![tagged_node("A", "n1"), tagged_node("B", "n2")],
+    );
+    set_runtime_topology(&mut app, &["n1"], &["n1"]);
+    let since = Instant::now() - Duration::from_secs(300);
+    app.subscription_state.pending_refresh_apply = Some(PendingRefreshApply {
+        diff: SubscriptionDiff {
+            added: 1,
+            removed: 0,
+            auto_changed: true,
+        },
+        since,
+        wait_logged: true,
+    });
+    app.reconcile_subscription_apply_after_start();
+    let pending = app
+        .subscription_state
+        .pending_refresh_apply
+        .as_ref()
+        .expect("pending apply");
+    assert_eq!(pending.since, since);
+    assert!(pending.wait_logged);
+    assert_eq!(pending.diff.added, 1);
+    assert!(pending.diff.auto_changed);
+}
+
+#[tokio::test]
+async fn fallback_restart_success_keeps_the_apply_cooldown() {
+    let (mut app, _dir) = test_app().await;
+    app.metrics_state.nodes = vec![tagged_node("A", "n1")];
+    let fallback = app.current_start_plan();
+    app.metrics_state.nodes = vec![tagged_node("B", "n2")];
+    let failed = app.current_start_plan();
+    let binary = app.paths.binary();
+    std::fs::write(&binary, "#!/bin/sh\nsleep 30\n").unwrap();
+    crate::fsutil::set_executable(&binary).unwrap();
+    set_runtime_topology(&mut app, &["n1"], &["n1"]);
+    app.note_subscription_apply();
+    assert!(app.subscription_state.pending_refresh_apply.is_some());
+    app.proxy_runtime.restart_fallback_plan = Some(fallback);
+    let epoch = app.proxy_runtime.epoch;
+    app.handle_event(AppEvent::ProxyStarted {
+        epoch,
+        plan: Box::new(failed),
+        result: Err("boom".to_string()),
+    })
+    .await;
+    assert!(app.subscription_state.pending_refresh_apply.is_some());
+    assert!(app.subscription_state.apply_retry_at.is_some());
+    assert_eq!(app.proxy_runtime.status, ProxyStatus::Starting);
+}
+
+#[tokio::test]
+async fn subscription_refresh_clears_the_apply_cooldown() {
+    let (mut app, _dir) = test_app().await;
+    app.subscription_state.apply_retry_at = Some(Instant::now() + Duration::from_secs(3600));
+    app.handle_subscriptions_refreshed(1, Vec::new());
+    assert!(app.subscription_state.apply_retry_at.is_none());
+
+    app.subscription_state.apply_retry_at = Some(Instant::now() + Duration::from_secs(3600));
+    let mut config = app.config.clone();
+    config.subscriptions.push(SubscriptionConfig {
+        id: "s".to_string(),
+        name: "airport".to_string(),
+        url: "https://example.com/sub".to_string(),
+        enabled: true,
+    });
+    app.save_config_changes(config).unwrap();
+    assert!(app.subscription_state.apply_retry_at.is_none());
+}
+
+#[tokio::test]
+async fn pending_apply_is_kept_while_a_restart_is_in_progress() {
+    let (mut app, _dir) = test_app().await;
+    app.metrics_state.nodes = vec![tagged_node("A", "n1"), tagged_node("B", "n2")];
+    set_runtime_topology(&mut app, &["n1"], &["n1"]);
+    app.proxy_runtime.status = ProxyStatus::Stopping;
+    app.proxy_runtime.restart_phase = RestartPhase::Starting;
+    let since = Instant::now() - Duration::from_secs(30);
+    app.subscription_state.pending_refresh_apply = Some(PendingRefreshApply {
+        diff: SubscriptionDiff {
+            added: 1,
+            removed: 0,
+            auto_changed: false,
+        },
+        since,
+        wait_logged: false,
+    });
+
+    app.maybe_apply_subscription_changes();
+
+    let pending = app
+        .subscription_state
+        .pending_refresh_apply
+        .as_ref()
+        .expect("pending apply survives an in-flight restart");
+    assert_eq!(pending.since, since);
 }
 
 #[tokio::test]

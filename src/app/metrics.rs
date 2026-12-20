@@ -341,7 +341,6 @@ impl App {
             PageCursor::Connection { id: None, index: 0 };
         self.metrics_state.delay_sweep_running = false;
         self.metrics_state.last_delay_sweep = None;
-        self.subscription_state.pending_refresh_apply = None;
         self.reset_health_state();
     }
 

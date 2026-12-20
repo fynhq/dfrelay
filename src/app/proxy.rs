@@ -467,6 +467,12 @@ impl App {
                 self.ui_state.confirm = ConfirmAction::None;
                 if self.proxy_runtime.status == ProxyStatus::Running {
                     self.note_subscription_apply();
+                    if self.subscription_state.pending_refresh_apply.is_some() {
+                        // RELIABILITY: a pending apply whose preflight keeps
+                        // failing must not retry on every tick.
+                        self.subscription_state.apply_retry_at =
+                            Some(Instant::now() + SUBSCRIPTION_APPLY_FAILURE_COOLDOWN);
+                    }
                 }
             }
         }

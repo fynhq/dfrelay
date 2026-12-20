@@ -486,6 +486,16 @@ impl App {
             return;
         };
         let (diff, since, wait_logged) = (pending.diff, pending.since, pending.wait_logged);
+        // A restart that is already in flight (including the Stopping/Starting
+        // phases, where the proxy is briefly absent) owns the pending apply;
+        // clearing it here would reset the max-defer clock and log noise.
+        if self.proxy_runtime.restart_phase.in_progress()
+            || self.binary_state.setup.downloading
+            || self.binary_state.setup.rollback_in_flight
+            || self.binary_state.install_in_flight
+        {
+            return;
+        }
         if self.proxy_runtime.proxy.is_none() || self.proxy_runtime.status != ProxyStatus::Running {
             self.subscription_state.pending_refresh_apply = None;
             if self.proxy_runtime.status == ProxyStatus::Failed {
@@ -499,15 +509,11 @@ impl App {
             return;
         }
         if self.subscription_state.refreshing_subscriptions
-            || self.proxy_runtime.restart_phase.in_progress()
             || self.health.recovery_in_flight
             || self
                 .subscription_state
                 .pending_restart_subscription
                 .is_some()
-            || self.binary_state.setup.downloading
-            || self.binary_state.setup.rollback_in_flight
-            || self.binary_state.install_in_flight
         {
             return;
         }
@@ -543,7 +549,6 @@ impl App {
             return;
         };
         if self.auto_restart_after_change() {
-            self.subscription_state.pending_refresh_apply = None;
             self.logger.app(
                 LogLevel::Info,
                 format!(
@@ -601,11 +606,16 @@ impl App {
             }
             return;
         }
-        self.subscription_state.pending_refresh_apply = Some(PendingRefreshApply {
-            diff,
-            since: Instant::now(),
-            wait_logged: false,
-        });
+        match self.subscription_state.pending_refresh_apply.as_mut() {
+            Some(pending) => pending.diff = diff,
+            None => {
+                self.subscription_state.pending_refresh_apply = Some(PendingRefreshApply {
+                    diff,
+                    since: Instant::now(),
+                    wait_logged: false,
+                });
+            }
+        }
         self.logger.app(
             LogLevel::Info,
             format!(
@@ -812,6 +822,7 @@ impl App {
         let node_count: usize = ordered.iter().map(|item| item.nodes.len()).sum();
         let capped = node_count > subscription::MAX_TOTAL_NODES;
         self.subscription_state.subscriptions = ordered;
+        self.subscription_state.apply_retry_at = None;
         self.recompute_nodes();
         self.clear_emergency_all_if_matched();
         if capped {
@@ -923,6 +934,7 @@ impl App {
         } else {
             self.subscription_state.subscriptions.push(runtime);
         }
+        self.subscription_state.apply_retry_at = None;
         self.recompute_nodes();
         self.clear_emergency_all_if_matched();
         self.finalize_subscription_change();
