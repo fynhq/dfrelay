@@ -26,6 +26,19 @@ pub fn sanitize_owned(input: String) -> String {
     }
 }
 
+pub fn truncate_summary(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    let mut end = max_bytes.saturating_sub('…'.len_utf8());
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = input[..end].to_string();
+    out.push('…');
+    out
+}
+
 // SECURITY: strip control and bidi format characters from external text to prevent terminal injection.
 fn is_unsafe_format_char(ch: char) -> bool {
     matches!(
@@ -91,5 +104,15 @@ mod tests {
         assert_eq!(sanitized.as_ptr(), pointer);
 
         assert_eq!(sanitize_owned("a\nb".to_string()), "a b");
+    }
+
+    #[test]
+    fn truncate_summary_respects_the_byte_budget_and_char_boundaries() {
+        assert_eq!(truncate_summary("short", 10), "short");
+        let mut input = "a".repeat(9);
+        input.push('香');
+        let truncated = truncate_summary(&input, 10);
+        assert!(truncated.len() <= 10);
+        assert_eq!(truncated, "aaaaaaa…");
     }
 }

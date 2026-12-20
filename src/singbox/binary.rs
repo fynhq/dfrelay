@@ -18,6 +18,9 @@ const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_ASSET_BYTES: usize = 100 * 1024 * 1024;
 const MAX_MANUAL_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_ZIP_ENTRIES: usize = 4096;
+const CHECK_ERROR_SUMMARY_BYTES: usize = 1024;
+const MAX_DOWNLOAD_REDIRECTS: usize = 5;
 const EXEC_RETRIES: usize = 6;
 const EXEC_RETRY_MIN_DELAY: Duration = Duration::from_millis(25);
 
@@ -36,6 +39,15 @@ struct InstallJournal {
     new_metadata: BinaryMetadata,
     old_size: Option<u64>,
     new_size: u64,
+}
+
+// RELIABILITY: written before a rollback swaps binaries so a crash between the
+// renames can finish the swap and its metadata instead of leaving them mismatched.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RollbackJournal {
+    new_target_sha256: String,
+    new_version_metadata: String,
+    new_previous_metadata: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +73,8 @@ pub enum BinaryError {
     Http(u16),
     #[error("release API unavailable or no digest; manual download required")]
     ManualRequired,
+    #[error("download failed: {0}")]
+    DownloadFailed(String),
     #[error("no matching release asset for this platform")]
     NoAsset,
     #[error("SHA-256 mismatch: expected {expected}, got {actual}")]
@@ -176,6 +190,26 @@ impl BinaryManager {
         let _ = fs::remove_file(self.install_journal_path());
     }
 
+    fn rollback_journal_path(&self) -> PathBuf {
+        self.paths.bin_dir.join("rollback.journal")
+    }
+
+    fn write_rollback_journal(&self, journal: &RollbackJournal) -> Result<(), BinaryError> {
+        let text = serde_json::to_string_pretty(journal)
+            .map_err(|err| BinaryError::Version(err.to_string()))?;
+        fsutil::write_private_atomic(&self.rollback_journal_path(), text.as_bytes())?;
+        Ok(())
+    }
+
+    fn read_rollback_journal(&self) -> Option<RollbackJournal> {
+        let text = fs::read_to_string(self.rollback_journal_path()).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    fn remove_rollback_journal(&self) {
+        let _ = fs::remove_file(self.rollback_journal_path());
+    }
+
     pub async fn version(&self, binary: &Path) -> Result<String, BinaryError> {
         let mut command = tokio::process::Command::new(binary);
         command.arg("version").kill_on_drop(true);
@@ -247,6 +281,7 @@ impl BinaryManager {
 
         let attempts = download_attempts(&clients, &config.github_mirrors, &asset.url);
 
+        let mut last_failure: Option<BinaryError> = None;
         for (kind, client, url) in attempts {
             logger.app(
                 LogLevel::Info,
@@ -271,6 +306,7 @@ impl BinaryManager {
                         LogLevel::Warn,
                         format!("download attempt {kind} failed: {err}"),
                     );
+                    last_failure = Some(err);
                 }
             }
         }
@@ -279,7 +315,12 @@ impl BinaryManager {
             LogLevel::Warn,
             "all automatic download attempts failed; manual inbox required",
         );
-        Err(BinaryError::ManualRequired)
+        // PRESERVE the failure cause (disk full, check failed, digest mismatch)
+        // instead of reporting the manual-fallback hint for every error.
+        Err(match last_failure {
+            Some(err) => BinaryError::DownloadFailed(err.to_string()),
+            None => BinaryError::ManualRequired,
+        })
     }
 
     async fn attempt_install(
@@ -311,7 +352,7 @@ impl BinaryManager {
             if !is_supported_manual_file(&name) {
                 continue;
             }
-            let checksum = PathBuf::from(format!("{}.sha256", path.display()));
+            let checksum = sidecar_path(&path);
             candidates.push(InboxCandidate {
                 label: name,
                 has_checksum: checksum.is_file(),
@@ -379,6 +420,19 @@ impl BinaryManager {
             fs::read_to_string(self.paths.previous_binary_metadata()).ok();
         let previous_metadata = self.previous_metadata();
         let had_current = target.exists();
+        let metadata = previous_metadata
+            .filter(|metadata| metadata.version == version)
+            .unwrap_or_else(|| self.minimal_metadata(&version));
+        let new_version_metadata = serde_json::to_string_pretty(&metadata)
+            .map_err(|err| BinaryError::Version(err.to_string()))?;
+        let new_target_sha256 = file_sha256(&previous).ok_or_else(|| {
+            BinaryError::Io(io::Error::other("cannot hash the previous sing-box binary"))
+        })?;
+        self.write_rollback_journal(&RollbackJournal {
+            new_target_sha256,
+            new_version_metadata,
+            new_previous_metadata: current_metadata.clone(),
+        })?;
 
         // RELIABILITY: from here on a guard restores both binaries and both metadata files
         // when any step fails, so a partial rollback is never reported as success.
@@ -388,6 +442,7 @@ impl BinaryManager {
             swap: self.paths.bin_dir.join("sing-box.swap"),
             version_metadata: self.paths.binary_metadata(),
             previous_metadata: self.paths.previous_binary_metadata(),
+            journal: self.rollback_journal_path(),
             saved_version_metadata: current_metadata.clone(),
             saved_previous_metadata,
             version_metadata_written: false,
@@ -409,9 +464,6 @@ impl BinaryManager {
         }
         guard.previous_metadata_written = true;
 
-        let metadata = previous_metadata
-            .filter(|metadata| metadata.version == version)
-            .unwrap_or_else(|| self.minimal_metadata(&version));
         if let Err(err) = self.write_metadata(&metadata) {
             return Err(guard.fail(err));
         }
@@ -665,6 +717,11 @@ impl BinaryManager {
 
     fn recover_interrupted_install(&self, target: &Path, previous: &Path) {
         let staging = self.paths.bin_dir.join("sing-box.swap");
+        if let Some(journal) = self.read_rollback_journal() {
+            self.recover_rollback(target, previous, &staging, &journal);
+            self.remove_rollback_journal();
+            return;
+        }
         if let Some(journal) = self.read_install_journal() {
             self.recover_journal(target, previous, &staging, &journal);
             self.remove_install_journal();
@@ -679,6 +736,53 @@ impl BinaryManager {
             let _ = fs::rename(&staging, previous);
         } else {
             self.preserve_recovered(&staging);
+        }
+    }
+
+    fn recover_rollback(
+        &self,
+        target: &Path,
+        previous: &Path,
+        staging: &Path,
+        journal: &RollbackJournal,
+    ) {
+        let staging_exists = staging.is_file();
+        if !target.is_file() {
+            // Crashed before the old previous was moved into place: put the
+            // staged current binary back; metadata was not touched yet.
+            if staging_exists {
+                let _ = fs::rename(staging, target);
+            }
+            return;
+        }
+        let swapped = file_sha256(target).is_some_and(|sha| sha == journal.new_target_sha256);
+        if swapped {
+            if !previous.is_file() && staging_exists {
+                let _ = fs::rename(staging, previous);
+            } else if staging_exists {
+                self.preserve_recovered(staging);
+            }
+            self.apply_rollback_journal_metadata(journal);
+        } else if staging_exists {
+            self.preserve_recovered(staging);
+        }
+    }
+
+    fn apply_rollback_journal_metadata(&self, journal: &RollbackJournal) {
+        let _ = fsutil::write_private_atomic(
+            &self.paths.binary_metadata(),
+            journal.new_version_metadata.as_bytes(),
+        );
+        match journal.new_previous_metadata.as_deref() {
+            Some(text) => {
+                let _ = fsutil::write_private_atomic(
+                    &self.paths.previous_binary_metadata(),
+                    text.as_bytes(),
+                );
+            }
+            None => {
+                let _ = remove_file_if_exists(&self.paths.previous_binary_metadata());
+            }
         }
     }
 
@@ -778,6 +882,7 @@ struct RollbackGuard {
     swap: PathBuf,
     version_metadata: PathBuf,
     previous_metadata: PathBuf,
+    journal: PathBuf,
     saved_version_metadata: Option<String>,
     saved_previous_metadata: Option<String>,
     version_metadata_written: bool,
@@ -872,11 +977,16 @@ impl RollbackGuard {
         self.finished = true;
         let metadata = self.restore_metadata();
         let binaries = self.restore_binaries();
-        metadata.and(binaries)
+        let outcome = metadata.and(binaries);
+        if outcome.is_ok() {
+            let _ = fs::remove_file(&self.journal);
+        }
+        outcome
     }
 
     fn finish(&mut self) {
         self.finished = true;
+        let _ = fs::remove_file(&self.journal);
     }
 
     fn fail(&mut self, cause: BinaryError) -> BinaryError {
@@ -1012,8 +1122,21 @@ pub(crate) async fn run_cli_check(
     if output.status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+        let summary = summarize_check_stderr(&String::from_utf8_lossy(&output.stderr));
+        if summary.is_empty() {
+            Err(format!("sing-box check failed ({})", output.status))
+        } else {
+            Err(summary)
+        }
     }
+}
+
+// RELIABILITY: stderr is untrusted config diagnostics; keep a bounded single-line
+// summary so errors never flood the TUI, log ring, or log files.
+fn summarize_check_stderr(stderr: &str) -> String {
+    let cleaned = crate::text::sanitize_owned(stderr.trim().to_string());
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    crate::text::truncate_summary(&collapsed, CHECK_ERROR_SUMMARY_BYTES)
 }
 
 fn env_proxy_url() -> Option<String> {
@@ -1047,8 +1170,9 @@ fn network_error(err: reqwest::Error) -> BinaryError {
 fn download_client() -> Result<Client, BinaryError> {
     Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
+        .read_timeout(Duration::from_secs(30))
         .user_agent(format!("DFRelay/{}", crate::version::BASE))
         .build()
         .map_err(network_error)
@@ -1058,11 +1182,45 @@ fn proxy_client(url: &str) -> Result<Client, BinaryError> {
     let proxy = Proxy::all(url).map_err(network_error)?;
     Client::builder()
         .proxy(proxy)
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
+        .read_timeout(Duration::from_secs(30))
         .user_agent(format!("DFRelay/{}", crate::version::BASE))
         .build()
         .map_err(network_error)
+}
+
+async fn https_get(client: &Client, url: &str) -> Result<reqwest::Response, BinaryError> {
+    let mut current = url.to_string();
+    for _ in 0..=MAX_DOWNLOAD_REDIRECTS {
+        let response = client.get(&current).send().await.map_err(network_error)?;
+        if !response.status().is_redirection() {
+            return Ok(response);
+        }
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(|| {
+                BinaryError::Network("redirect without a Location header".to_string())
+            })?;
+        current = redirect_target(&current, location)?;
+    }
+    Err(BinaryError::Network("too many redirects".to_string()))
+}
+
+fn redirect_target(current: &str, location: &str) -> Result<String, BinaryError> {
+    let base =
+        url::Url::parse(current).map_err(|_| BinaryError::Network("invalid URL".to_string()))?;
+    let target = base
+        .join(location)
+        .map_err(|_| BinaryError::Network("invalid redirect URL".to_string()))?;
+    if target.scheme() != "https" {
+        return Err(BinaryError::Network(
+            "download redirected to a non-HTTPS URL".to_string(),
+        ));
+    }
+    Ok(target.to_string())
 }
 
 async fn resolve_latest_release(
@@ -1105,7 +1263,7 @@ async fn resolve_latest_release(
 }
 
 async fn fetch_latest_release(client: &Client, api: &str) -> Result<ReleaseAsset, BinaryError> {
-    let response = client.get(api).send().await.map_err(network_error)?;
+    let response = https_get(client, api).await?;
     let status = response.status();
     if !status.is_success() {
         return Err(BinaryError::Http(status.as_u16()));
@@ -1177,7 +1335,7 @@ async fn download_and_verify(
     expected_digest: &str,
     dir: &Path,
 ) -> Result<TempAsset, BinaryError> {
-    let mut response = client.get(url).send().await.map_err(network_error)?;
+    let mut response = https_get(client, url).await?;
     let status = response.status();
     if !status.is_success() {
         return Err(BinaryError::Http(status.as_u16()));
@@ -1206,14 +1364,19 @@ async fn download_and_verify(
     writer.get_ref().sync_all()?;
     drop(writer);
     let actual = crate::hex::encode(context.finish().as_ref());
-    let expected = expected_digest.trim_start_matches("sha256:");
-    if !actual.eq_ignore_ascii_case(expected) {
+    if !digest_matches(expected_digest, &actual) {
+        let expected = expected_digest.trim_start_matches("sha256:");
         return Err(BinaryError::DigestMismatch {
             expected: expected.to_string(),
             actual,
         });
     }
     Ok(asset)
+}
+
+fn digest_matches(expected: &str, actual: &str) -> bool {
+    let expected = expected.trim_start_matches("sha256:");
+    actual.eq_ignore_ascii_case(expected)
 }
 
 // Stream the zip entry straight to the destination writer.
@@ -1224,11 +1387,24 @@ fn extract_zip_to<R: Read + io::Seek, W: Write>(
 ) -> Result<(), BinaryError> {
     let mut archive =
         zip::ZipArchive::new(reader).map_err(|err| BinaryError::Archive(err.to_string()))?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(BinaryError::Archive("zip has too many entries".to_string()));
+    }
     let mut found = false;
     for index in 0..archive.len() {
         let mut entry = archive
             .by_index(index)
             .map_err(|err| BinaryError::Archive(err.to_string()))?;
+        let raw_name = entry
+            .name()
+            .map_err(|err| BinaryError::Archive(err.to_string()))?;
+        if Path::new(raw_name.as_ref())
+            .file_name()
+            .and_then(|name| name.to_str())
+            != Some("sing-box")
+        {
+            continue;
+        }
         let Some(path) = entry.enclosed_name() else {
             return Err(BinaryError::Archive("unsafe zip path".to_string()));
         };
@@ -1383,8 +1559,28 @@ fn is_supported_manual_file(name: &str) -> bool {
         || lower.starts_with("sing-box-")
 }
 
+fn sidecar_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".sha256");
+    PathBuf::from(name)
+}
+
+fn file_sha256(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        context.update(&buffer[..read]);
+    }
+    Some(crate::hex::encode(context.finish().as_ref()))
+}
+
 fn read_sidecar_checksum(path: &Path) -> Result<Option<String>, BinaryError> {
-    let sidecar = PathBuf::from(format!("{}.sha256", path.display()));
+    let sidecar = sidecar_path(path);
     if !sidecar.is_file() {
         return Ok(None);
     }
@@ -1445,6 +1641,38 @@ mod tests {
         assert!(asset_name("1.14.4", "android", "aarch64").is_none());
         assert!(asset_name("1.14.4", "windows", "x86_64").is_none());
         assert!(asset_name("1.14.4", "linux", "armv7").is_none());
+    }
+
+    #[test]
+    fn digest_matching_accepts_sha256_prefix_and_ignores_case() {
+        assert!(digest_matches("sha256:ABCDEF", "abcdef"));
+        assert!(digest_matches("abcdef", "ABCDEF"));
+        assert!(!digest_matches("sha256:abc", "abd"));
+        assert!(!digest_matches("abc", "abcd"));
+    }
+
+    #[test]
+    fn release_asset_requires_the_platform_asset_and_reads_digests() {
+        let value = serde_json::json!({
+            "tag_name": "v1.14.4",
+            "assets": [{
+                "name": "sing-box-1.14.4-linux-amd64-musl.tar.gz",
+                "browser_download_url": "https://github.com/x/y/releases/download/v1.14.4/sing-box-1.14.4-linux-amd64-musl.tar.gz",
+                "digest": "sha256:deadbeef"
+            }]
+        });
+        let asset = release_asset(&value, "linux", "x86_64").unwrap();
+        assert_eq!(asset.version, "1.14.4");
+        assert_eq!(asset.digest.as_deref(), Some("sha256:deadbeef"));
+        assert!(release_asset(&value, "linux", "aarch64").is_none());
+        let no_digest = serde_json::json!({
+            "tag_name": "v1.14.4",
+            "assets": [{ "name": "sing-box-1.14.4-linux-amd64-musl.tar.gz", "browser_download_url": "https://example.com/a" }]
+        });
+        assert!(release_asset(&no_digest, "linux", "x86_64")
+            .unwrap()
+            .digest
+            .is_none());
     }
 
     #[test]
@@ -1598,6 +1826,164 @@ mod tests {
             ("b/sing-box", b"second", None),
         ]);
         assert!(extract_zip(&bytes).is_err());
+    }
+
+    #[test]
+    fn zip_skips_unrelated_unsafe_entries() {
+        let bytes = zip_bytes(&[
+            ("../unrelated.txt", b"ignored", None),
+            ("nested/sing-box", b"#!/bin/sh\n", None),
+        ]);
+        assert_eq!(extract_zip(&bytes).unwrap(), b"#!/bin/sh\n");
+    }
+
+    #[test]
+    fn zip_rejects_archives_with_too_many_entries() {
+        let names: Vec<String> = (0..=MAX_ZIP_ENTRIES).map(|i| format!("f{i}.txt")).collect();
+        let entries: Vec<(&str, &[u8], Option<u32>)> = names
+            .iter()
+            .map(|name| (name.as_str(), &b""[..], None))
+            .collect();
+        let bytes = zip_bytes(&entries);
+        let err = extract_zip(&bytes).unwrap_err();
+        assert!(err.to_string().contains("too many entries"), "{err}");
+    }
+
+    #[test]
+    fn redirect_targets_must_stay_on_https() {
+        let target =
+            redirect_target("https://github.com/a/b", "/releases/download/v1/x.tar.gz").unwrap();
+        assert_eq!(target, "https://github.com/releases/download/v1/x.tar.gz");
+        assert!(redirect_target("https://github.com/a", "http://mirror.example/x").is_err());
+        assert!(redirect_target("https://github.com/a", "https://cdn.example/x").is_ok());
+    }
+
+    #[test]
+    fn check_stderr_summary_is_single_line_and_bounded() {
+        let noisy = format!(
+            "ERROR first line\nsecond\x1b[31m line {}\n",
+            "x".repeat(4096)
+        );
+        let summary = summarize_check_stderr(&noisy);
+        assert!(summary.len() <= CHECK_ERROR_SUMMARY_BYTES);
+        assert!(!summary.contains('\n'));
+        assert!(!summary.contains('\x1b'));
+        assert!(summary.ends_with('…'));
+        assert_eq!(summarize_check_stderr("  \n "), "");
+    }
+
+    #[test]
+    fn rollback_journal_completes_a_half_swapped_rollback() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure().unwrap();
+        // Crash state: the old current sits in sing-box.swap, the old previous
+        // is already at bin/sing-box, and the previous slot is empty.
+        fs::write(paths.binary(), b"old-previous").unwrap();
+        fs::write(paths.bin_dir.join("sing-box.swap"), b"old-current").unwrap();
+        let metadata = BinaryMetadata {
+            version: "1.14.4".to_string(),
+            source: "github".to_string(),
+            sha256: Some("abc".to_string()),
+            installed_at: "2026-12-20 00:00:00".to_string(),
+            verified: true,
+        };
+        let journal = RollbackJournal {
+            new_target_sha256: sha256_hex(b"old-previous"),
+            new_version_metadata: serde_json::to_string_pretty(&metadata).unwrap(),
+            new_previous_metadata: Some("{\"version\":\"1.15.0\"}".to_string()),
+        };
+        write_rollback_journal_for_test(&paths, &journal);
+        let manager = BinaryManager::new(paths.clone());
+
+        manager.recover_install();
+
+        assert_eq!(fs::read(paths.binary()).unwrap(), b"old-previous");
+        assert_eq!(fs::read(paths.previous_binary()).unwrap(), b"old-current");
+        assert_eq!(manager.metadata().unwrap().version, "1.14.4");
+        assert_eq!(
+            fs::read_to_string(paths.previous_binary_metadata()).unwrap(),
+            "{\"version\":\"1.15.0\"}"
+        );
+        assert!(!paths.bin_dir.join("rollback.journal").exists());
+        assert!(!paths.bin_dir.join("sing-box.swap").exists());
+    }
+
+    #[test]
+    fn rollback_journal_restores_the_staged_current_when_target_is_missing() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure().unwrap();
+        fs::write(paths.previous_binary(), b"old-previous").unwrap();
+        fs::write(paths.bin_dir.join("sing-box.swap"), b"old-current").unwrap();
+        let journal = RollbackJournal {
+            new_target_sha256: sha256_hex(b"old-previous"),
+            new_version_metadata: "{}".to_string(),
+            new_previous_metadata: None,
+        };
+        write_rollback_journal_for_test(&paths, &journal);
+
+        BinaryManager::new(paths.clone()).recover_install();
+
+        assert_eq!(fs::read(paths.binary()).unwrap(), b"old-current");
+        assert_eq!(fs::read(paths.previous_binary()).unwrap(), b"old-previous");
+        assert!(!paths.binary_metadata().exists());
+        assert!(!paths.bin_dir.join("rollback.journal").exists());
+    }
+
+    #[test]
+    fn rollback_journal_applies_metadata_when_binaries_already_swapped() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure().unwrap();
+        fs::write(paths.binary(), b"old-previous").unwrap();
+        fs::write(paths.previous_binary(), b"old-current").unwrap();
+        let journal = RollbackJournal {
+            new_target_sha256: sha256_hex(b"old-previous"),
+            new_version_metadata: "{\"version\":\"rolled\"}".to_string(),
+            new_previous_metadata: Some("{\"version\":\"current\"}".to_string()),
+        };
+        write_rollback_journal_for_test(&paths, &journal);
+
+        BinaryManager::new(paths.clone()).recover_install();
+
+        assert_eq!(
+            fs::read_to_string(paths.binary_metadata()).unwrap(),
+            "{\"version\":\"rolled\"}"
+        );
+        assert_eq!(
+            fs::read_to_string(paths.previous_binary_metadata()).unwrap(),
+            "{\"version\":\"current\"}"
+        );
+        assert!(!paths.bin_dir.join("rollback.journal").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_manual_file_names_keep_their_sidecar() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        paths.ensure().unwrap();
+        let name = OsString::from_vec(b"sing-box-\xff.tar.gz".to_vec());
+        let archive = paths.inbox_dir.join(name);
+        fs::write(&archive, b"data").unwrap();
+        fs::write(sidecar_path(&archive), sha256_hex(b"data")).unwrap();
+        let manager = BinaryManager::new(paths.clone());
+        let candidates = manager.scan_inbox().unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert!(candidates[0].has_checksum);
+        assert_eq!(
+            read_sidecar_checksum(&archive).unwrap().as_deref(),
+            Some(sha256_hex(b"data").as_str())
+        );
+    }
+
+    fn write_rollback_journal_for_test(paths: &Paths, journal: &RollbackJournal) {
+        let text = serde_json::to_vec(journal).unwrap();
+        fsutil::write_private_atomic(&paths.bin_dir.join("rollback.journal"), text.as_slice())
+            .unwrap();
     }
 
     #[test]

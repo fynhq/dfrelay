@@ -189,6 +189,35 @@ mod tests {
         gz
     }
 
+    // Writes the raw entry name so traversal and absolute paths can be built
+    // even though `append_data` validates paths.
+    fn tar_gz_raw(name: &str, size: usize) -> Vec<u8> {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let data = vec![0u8; size];
+            let mut header = tar::Header::new_gnu();
+            header.set_size(size as u64);
+            header.set_mode(0o644);
+            header.set_entry_type(tar::EntryType::Regular);
+            {
+                let gnu = header.as_gnu_mut().unwrap();
+                let bytes = name.as_bytes();
+                gnu.name[..bytes.len()].copy_from_slice(bytes);
+            }
+            header.set_cksum();
+            builder.append(&header, data.as_slice()).unwrap();
+            builder.finish().unwrap();
+        }
+        let mut gz = Vec::new();
+        {
+            let mut encoder = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::fast());
+            encoder.write_all(&tar_bytes).unwrap();
+            encoder.finish().unwrap();
+        }
+        gz
+    }
+
     fn extract(gz: &[u8], max: u64, total: u64, entries: u64) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
         extract_tar_gz_entry_to_with_limits(
@@ -236,5 +265,22 @@ mod tests {
         let gz = tar_gz(&[("sing-box", 128 * 1024)]);
         let err = extract(&gz, 32 * 1024, 1 << 20, 16).unwrap_err();
         assert!(err.contains("too large"), "{err}");
+    }
+
+    #[test]
+    fn rejects_traversal_and_absolute_target_paths() {
+        let gz = tar_gz_raw("../sing-box", 8);
+        let err = extract(&gz, 4096, 1 << 20, 16).unwrap_err();
+        assert!(err.contains("unsafe archive path"), "{err}");
+        let gz = tar_gz_raw("/sing-box", 8);
+        let err = extract(&gz, 4096, 1 << 20, 16).unwrap_err();
+        assert!(err.contains("unsafe archive path"), "{err}");
+    }
+
+    #[test]
+    fn rejects_duplicate_target_entries() {
+        let gz = tar_gz(&[("a/sing-box", 8), ("b/sing-box", 8)]);
+        let err = extract(&gz, 4096, 1 << 20, 16).unwrap_err();
+        assert!(err.contains("multiple"), "{err}");
     }
 }

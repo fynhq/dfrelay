@@ -113,22 +113,41 @@ impl Config {
             Err(err) => warnings.push(format!("cannot inspect config file permissions: {err}")),
         }
 
-        let mut config = match fs::read_to_string(path) {
-            Ok(text) => match toml::from_str::<Self>(&text) {
-                Ok(config) => config,
-                Err(err) => {
+        let mut config = match fs::read(path) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => match toml::from_str::<Self>(&text) {
+                    Ok(config) => {
+                        let unknown = unknown_config_keys(&text);
+                        if !unknown.is_empty() {
+                            warnings.push(format!(
+                                "unknown config keys ignored: {}",
+                                unknown.join(", ")
+                            ));
+                        }
+                        config
+                    }
+                    Err(err) => {
+                        warnings.push(format!(
+                            "parse config failed: {}; moved invalid file to {} and using defaults",
+                            toml_error_summary(&err, &text),
+                            backup_target(path)
+                        ));
+                        Self::default()
+                    }
+                },
+                Err(_) => {
                     warnings.push(format!(
-                        "parse config failed: {}; moved invalid file to {} and using defaults",
-                        toml_error_summary(&err, &text),
-                        backup_invalid_config(path)
-                            .map(|backup| backup.display().to_string())
-                            .unwrap_or_else(|| "(backup failed)".to_string())
+                        "config file is not valid UTF-8; moved invalid file to {} and using defaults",
+                        backup_target(path)
                     ));
                     Self::default()
                 }
             },
             Err(err) => {
-                warnings.push(format!("read config failed, using defaults: {err}"));
+                warnings.push(format!(
+                    "read config failed: {err}; moved unreadable file to {} and using defaults",
+                    backup_target(path)
+                ));
                 Self::default()
             }
         };
@@ -483,6 +502,49 @@ fn backup_invalid_config(path: &Path) -> Option<PathBuf> {
     Some(backup)
 }
 
+fn backup_target(path: &Path) -> String {
+    backup_invalid_config(path)
+        .map(|backup| backup.display().to_string())
+        .unwrap_or_else(|| "(backup failed)".to_string())
+}
+
+const CONFIG_KEYS: [&str; 21] = [
+    "language",
+    "port",
+    "enable_ipv6",
+    "bypass_lan",
+    "allow_lan",
+    "lan_username",
+    "lan_password",
+    "dns_servers",
+    "test_url",
+    "test_interval",
+    "tolerance_ms",
+    "idle_timeout",
+    "keywords_include",
+    "keywords_exclude",
+    "subscription_refresh_hours",
+    "app_log_level",
+    "singbox_log_level",
+    "github_mirrors",
+    "proxy_ip_v4_url",
+    "proxy_ip_v6_url",
+    "subscriptions",
+];
+
+fn unknown_config_keys(text: &str) -> Vec<String> {
+    let Ok(table) = toml::from_str::<toml::Table>(text) else {
+        return Vec::new();
+    };
+    let mut unknown: Vec<String> = table
+        .keys()
+        .filter(|key| !CONFIG_KEYS.contains(&key.as_str()))
+        .cloned()
+        .collect();
+    unknown.sort();
+    unknown
+}
+
 // SECURITY: never echo toml::de::Error's Display or message here; both can contain the
 // offending source line or scalar value (for example a secret). Only the category and
 // position are reported.
@@ -713,6 +775,38 @@ mod tests {
         assert!(warnings
             .iter()
             .any(|warning| warning.contains("moved invalid file")));
+    }
+
+    #[test]
+    fn non_utf8_config_is_backed_up_before_defaults_are_used() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, b"port = 12345\n\xff\xfe broken").unwrap();
+        let (config, warnings) = Config::load_or_default(&path, Lang::Zh);
+        assert_eq!(config.port, DEFAULT_PORT);
+        assert!(!path.exists());
+        let backup = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.to_string_lossy().contains(".invalid-"))
+            .expect("invalid backup");
+        assert_eq!(fs::read(backup).unwrap(), b"port = 12345\n\xff\xfe broken");
+        assert!(warnings
+            .iter()
+            .any(|warning| warning.contains("not valid UTF-8")));
+    }
+
+    #[test]
+    fn unknown_top_level_keys_are_reported_without_failing_the_load() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "port = 12345\nprot = 1\nsingbox_path = \"/opt/x\"\n").unwrap();
+        let (config, warnings) = Config::load_or_default(&path, Lang::Zh);
+        assert_eq!(config.port, 12345);
+        let joined = warnings.join("\n");
+        assert!(joined.contains("prot, singbox_path"), "{joined}");
+        assert!(path.exists());
     }
 
     #[test]

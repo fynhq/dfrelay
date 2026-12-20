@@ -54,7 +54,7 @@ struct ChildSignal {
     pid: u32,
     #[cfg(target_os = "linux")]
     pidfd: std::os::fd::RawFd,
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     start_time: Option<(u64, u64)>,
 }
 
@@ -81,7 +81,7 @@ impl ChildSignal {
             pid,
             #[cfg(target_os = "linux")]
             pidfd,
-            #[cfg(target_os = "macos")]
+            #[cfg(unix)]
             start_time: process_start_time(pid),
         }
     }
@@ -111,15 +111,15 @@ impl ChildSignal {
         if self.pid == 0 {
             return Ok(());
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         if self
             .start_time
             .is_some_and(|start| process_start_time(self.pid) != Some(start))
         {
             return Ok(());
         }
-        // SAFETY: kill has no memory-safety preconditions. macOS verifies the process
-        // start time first to close the pid-reuse window.
+        // SAFETY: kill has no memory-safety preconditions. The fallback path
+        // verifies the process start time first to close the pid-reuse window.
         let result = unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGTERM) };
         if result == 0 {
             Ok(())
@@ -365,13 +365,15 @@ pub async fn start(
     logger: &Logger,
     preferred: Option<&str>,
 ) -> Result<RunningProxy, SupervisorError> {
+    // Clean up any orphan from a previous daemon before any early return so a
+    // missing binary or empty node set cannot leave the old child running.
+    cleanup_orphan(paths, logger).await;
     if nodes.is_empty() {
         return Err(SupervisorError::NoNodes);
     }
     let binary = BinaryManager::new(paths.clone())
         .locate()
         .ok_or(SupervisorError::BinaryMissing)?;
-    cleanup_orphan(paths, logger).await;
 
     let port = config.port;
     let listen_v4 = if config.allow_lan {
@@ -434,6 +436,12 @@ pub async fn start(
     let mut child = command.spawn()?;
     let pid = child.id().unwrap_or(0);
     let state_path = record_child_state(paths, pid);
+    if state_path.is_none() {
+        logger.app(
+            LogLevel::Warn,
+            "record sing-box child state failed; orphan cleanup may miss this process",
+        );
+    }
     let signal = ChildSignal::new(pid);
     let mut log_tasks = Vec::new();
     if let Some(stdout) = child.stdout.take() {

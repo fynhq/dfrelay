@@ -1,6 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -106,16 +106,15 @@ where
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("data");
-    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp = parent.join(format!(".{name}.{}.{counter}.tmp", std::process::id()));
+    let temp = create_temp_private_file(parent, name)?;
     let result = (|| {
         {
-            let mut file = open_private_file(&temp, false)?;
+            let mut file = temp.1;
             write(&mut file)?;
             file.flush()?;
             file.sync_all()?;
         }
-        fs::rename(&temp, path)?;
+        fs::rename(&temp.0, path)?;
         #[cfg(unix)]
         {
             if let Ok(dir) = File::open(parent) {
@@ -125,9 +124,42 @@ where
         Ok(())
     })();
     if result.is_err() {
-        let _ = fs::remove_file(&temp);
+        let _ = fs::remove_file(&temp.0);
     }
     result
+}
+
+// SECURITY: create the temporary file exclusively so a pre-existing entry at a
+// predictable name can never be truncated or followed through a symlink.
+fn create_temp_private_file(parent: &Path, name: &str) -> io::Result<(PathBuf, File)> {
+    for _ in 0..8 {
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(".{name}.{}.{counter}.tmp", std::process::id()));
+        let opened = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&temp)
+            }
+            #[cfg(not(unix))]
+            {
+                OpenOptions::new().create_new(true).write(true).open(&temp)
+            }
+        };
+        match opened {
+            Ok(file) => return Ok((temp, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create a temporary file",
+    ))
 }
 
 #[cfg(test)]

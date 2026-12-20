@@ -531,6 +531,7 @@ impl App {
             .map_err(|err| err.to_string())?;
         self.config = config;
         if subscriptions_changed {
+            self.subscription_state.apply_retry_at = None;
             self.prune_last_good_sources();
         }
         Ok(())
@@ -1119,7 +1120,7 @@ impl App {
             last_good_nodes: self.last_good.node_count,
             last_good_subscriptions: self.last_good.source_count,
             restart_attempts: self.proxy_runtime.restart_attempts,
-            restart_degraded: self.proxy_runtime.restart_attempts >= MAX_RESTART_ATTEMPTS,
+            restart_degraded: self.proxy_runtime.restart_attempts > MAX_RESTART_ATTEMPTS,
             next_restart_in_secs: self
                 .proxy_runtime
                 .restart_at

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::fsutil;
 
 const MAX_BUFFER_LINES: usize = 2000;
+const MAX_LINE_BYTES: usize = 8 * 1024;
 const RETENTION_DAYS: i64 = 7;
 const LOG_FAILURE_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 const WRITER_QUEUE: usize = 4096;
@@ -520,12 +521,12 @@ impl Logger {
         if date_changed {
             inner.date = date.clone();
         }
-        let message: String = message.into();
+        let message = crate::text::sanitize_owned(message.into());
         let line = LogLine {
             timestamp: now.strftime("%Y-%m-%d %H:%M:%S%.3f").to_string(),
             level,
             component,
-            message: crate::text::sanitize_owned(message),
+            message: crate::text::truncate_summary(&message, MAX_LINE_BYTES),
         };
         inner.lines.push_back(line.clone());
         inner.generation = inner.generation.wrapping_add(1);
@@ -605,9 +606,25 @@ impl Logger {
 
     pub fn flush(&self) {
         let (ack, done) = mpsc::sync_channel(1);
-        if self.writer.send(WriterMsg::Flush(Some(ack))).is_err() {
-            self.internal_warning("log writer is unavailable; flush skipped");
-            return;
+        let deadline = Instant::now() + FLUSH_TIMEOUT;
+        let mut message = WriterMsg::Flush(Some(ack));
+        // RELIABILITY: never block shutdown forever on a stalled writer thread.
+        loop {
+            match self.writer.try_send(message) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    if Instant::now() >= deadline {
+                        self.internal_warning("log writer is busy; flush skipped");
+                        return;
+                    }
+                    message = returned;
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    self.internal_warning("log writer is unavailable; flush skipped");
+                    return;
+                }
+            }
         }
         if done.recv_timeout(FLUSH_TIMEOUT).is_err() {
             self.internal_warning("log writer did not flush within the timeout");
@@ -810,6 +827,22 @@ mod tests {
         assert!(!file.contains('\x1b'));
         assert!(!file.contains('\x07'));
         assert_eq!(file.lines().count(), 1);
+    }
+
+    #[test]
+    fn oversized_messages_are_truncated_in_buffer_and_file() {
+        let dir = TempDir::new().unwrap();
+        let logger = Logger::new(dir.path(), LogLevel::Info, LogLevel::Info).unwrap();
+        let huge = format!("start {}", "x".repeat(MAX_LINE_BYTES * 4));
+        logger.app(LogLevel::Info, huge);
+        logger.flush();
+        let recent = logger.recent(1);
+        assert!(recent[0].message.len() <= MAX_LINE_BYTES);
+        assert!(recent[0].message.ends_with('…'));
+        let file = fs::read_to_string(logger.current_file()).unwrap();
+        let written = file.lines().next().unwrap();
+        assert!(written.len() <= MAX_LINE_BYTES + 128);
+        assert!(written.ends_with('…'));
     }
 
     #[test]

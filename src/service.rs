@@ -1089,6 +1089,32 @@ mod tests {
     }
 
     #[test]
+    fn invalid_markers_report_recovery_steps() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(MARKER_FILE);
+        std::fs::write(&path, "not json").unwrap();
+        let err = load_marker(dir.path()).unwrap_err();
+        assert!(err.contains("service forget"), "{err}");
+
+        std::fs::write(&path, serde_json::json!({ "version": 999 }).to_string()).unwrap();
+        let err = load_marker(dir.path()).unwrap_err();
+        assert!(
+            err.contains("unsupported service marker version 999"),
+            "{err}"
+        );
+
+        std::fs::write(
+            &path,
+            serde_json::json!({ "version": MARKER_VERSION, "identity": null }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_marker(dir.path()).unwrap(),
+            Some(ServiceMarkerState::ManagedWithoutIdentity)
+        );
+    }
+
+    #[test]
     fn marker_can_be_removed_for_ad_hoc_recovery() {
         let dir = TempDir::new().unwrap();
         write_marker(dir.path(), None).unwrap();
