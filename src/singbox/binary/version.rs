@@ -4,7 +4,9 @@ use std::io::Read;
 
 pub(super) fn metadata_matches_binary(metadata: &BinaryMetadata, binary: &Path) -> bool {
     metadata.sha256.as_deref().is_some_and(|expected| {
-        sha256_file(binary).is_ok_and(|actual| actual.eq_ignore_ascii_case(expected))
+        expected.len() == 64
+            && expected.chars().all(|ch| ch.is_ascii_hexdigit())
+            && sha256_file(binary).is_ok_and(|actual| actual.eq_ignore_ascii_case(expected))
     })
 }
 
@@ -89,20 +91,6 @@ pub(super) fn sidecar_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(".sha256");
     PathBuf::from(name)
-}
-
-pub(super) fn file_sha256(path: &Path) -> Option<String> {
-    let mut file = fs::File::open(path).ok()?;
-    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer).ok()?;
-        if read == 0 {
-            break;
-        }
-        context.update(&buffer[..read]);
-    }
-    Some(crate::hex::encode(context.finish().as_ref()))
 }
 
 pub(super) fn read_sidecar_checksum(path: &Path) -> Result<Option<String>, BinaryError> {

@@ -77,8 +77,7 @@ fn failed_metadata_write_restores_the_current_binary() {
     fs::create_dir(paths.binary_metadata()).unwrap();
 
     let temp = manager.write_temp_binary(b"v2").unwrap();
-    let result =
-        manager.install_temp_binary(&temp, "1.15.0", Path::new("test"), None, true, &logger);
+    let result = manager.install_temp_binary(&temp, "1.15.0", Path::new("test"), true, &logger);
 
     assert!(result.is_err());
     assert_eq!(fs::read(paths.binary()).unwrap(), b"v1");
@@ -160,6 +159,8 @@ fn install_journal_finishes_a_replaced_binary_and_archives_the_swap() {
         .write_install_journal(&InstallJournal {
             old_metadata: Some(serde_json::to_string_pretty(&old).unwrap()),
             new_metadata: new.clone(),
+            old_binary_sha256: Some(sha256_hex(b"old")),
+            new_binary_sha256: Some(sha256_hex(b"new")),
             old_size: Some(3),
             new_size: 3,
         })
@@ -205,6 +206,8 @@ fn install_journal_restores_an_interrupted_swap() {
         .write_install_journal(&InstallJournal {
             old_metadata: Some(serde_json::to_string_pretty(&old).unwrap()),
             new_metadata: new,
+            old_binary_sha256: Some(sha256_hex(b"old")),
+            new_binary_sha256: Some(sha256_hex(b"new")),
             old_size: Some(3),
             new_size: 3,
         })
@@ -255,7 +258,7 @@ fn interrupted_install_is_recovered_before_the_next_install() {
 
     let temp = manager.write_temp_binary(b"v2").unwrap();
     manager
-        .install_temp_binary(&temp, "1.15.0", Path::new("test"), None, true, &logger)
+        .install_temp_binary(&temp, "1.15.0", Path::new("test"), true, &logger)
         .unwrap();
 
     assert_eq!(fs::read(paths.binary()).unwrap(), b"v2");
@@ -282,14 +285,14 @@ fn upgrading_keeps_only_the_previous_binary_for_rollback() {
 
     let temp = manager.write_temp_binary(b"v2").unwrap();
     manager
-        .install_temp_binary(&temp, "1.15.0", Path::new("test"), None, true, &logger)
+        .install_temp_binary(&temp, "1.15.0", Path::new("test"), true, &logger)
         .unwrap();
     assert_eq!(fs::read(paths.previous_binary()).unwrap(), b"v1");
     assert_eq!(fs::read(paths.binary()).unwrap(), b"v2");
 
     let temp = manager.write_temp_binary(b"v3").unwrap();
     manager
-        .install_temp_binary(&temp, "1.16.0", Path::new("test"), None, true, &logger)
+        .install_temp_binary(&temp, "1.16.0", Path::new("test"), true, &logger)
         .unwrap();
     assert_eq!(fs::read(paths.previous_binary()).unwrap(), b"v2");
     assert_eq!(fs::read(paths.binary()).unwrap(), b"v3");
@@ -352,6 +355,67 @@ fn temp_asset_is_removed_on_drop() {
 }
 
 #[tokio::test]
+async fn installs_unverified_raw_binary_with_its_own_digest() {
+    let dir = TempDir::new().unwrap();
+    let paths = test_paths(&dir);
+    paths.ensure().unwrap();
+    let manager = BinaryManager::new(paths.clone());
+    let logger = test_logger(&paths);
+    let binary = paths.inbox_dir.join("sing-box-custom");
+    fs::write(&binary, fake_binary_script("1.15.1")).unwrap();
+
+    let metadata = manager.install_from_inbox(&binary, &logger).await.unwrap();
+
+    assert!(!metadata.verified);
+    assert_eq!(
+        metadata.sha256.as_deref(),
+        Some(sha256_file(&paths.binary()).unwrap().as_str())
+    );
+    assert!(metadata_matches_binary(&metadata, &paths.binary()));
+}
+
+#[test]
+fn install_journal_uses_binary_digests_when_legacy_metadata_is_stale() {
+    let dir = TempDir::new().unwrap();
+    let paths = test_paths(&dir);
+    paths.ensure().unwrap();
+    let manager = BinaryManager::new(paths.clone());
+    let stale = |version: &str| BinaryMetadata {
+        version: version.to_string(),
+        source: "test".to_string(),
+        sha256: Some(sha256_hex(b"archive-digest")),
+        installed_at: "2026-11-01 00:00:00".to_string(),
+        verified: true,
+    };
+    fs::write(paths.binary(), b"new").unwrap();
+    fs::write(paths.previous_binary(), b"older").unwrap();
+    fs::write(paths.bin_dir.join("sing-box.swap"), b"old").unwrap();
+    fs::write(
+        paths.binary_metadata(),
+        serde_json::to_string_pretty(&stale("1.0.0")).unwrap(),
+    )
+    .unwrap();
+    manager
+        .write_install_journal(&InstallJournal {
+            old_metadata: Some(serde_json::to_string_pretty(&stale("1.0.0")).unwrap()),
+            new_metadata: stale("1.1.0"),
+            old_binary_sha256: Some(sha256_hex(b"old")),
+            new_binary_sha256: Some(sha256_hex(b"new")),
+            old_size: Some(3),
+            new_size: 3,
+        })
+        .unwrap();
+
+    manager.recover_install();
+
+    assert_eq!(fs::read(paths.binary()).unwrap(), b"new");
+    assert_eq!(fs::read(paths.previous_binary()).unwrap(), b"old");
+    assert_eq!(manager.metadata().unwrap().version, "1.1.0");
+    assert!(!paths.bin_dir.join("sing-box.swap").exists());
+    assert!(!manager.install_journal_path().exists());
+}
+
+#[tokio::test]
 async fn installs_verified_archive_from_inbox() {
     let dir = TempDir::new().unwrap();
     let paths = test_paths(&dir);
@@ -369,6 +433,14 @@ async fn installs_verified_archive_from_inbox() {
     assert!(metadata.verified);
     assert_eq!(metadata.version, "1.15.0");
     assert_eq!(manager.version(&paths.binary()).await.unwrap(), "1.15.0");
+    assert_eq!(
+        metadata.sha256.as_deref(),
+        Some(sha256_file(&paths.binary()).unwrap().as_str())
+    );
+    assert!(metadata_matches_binary(
+        &manager.metadata().unwrap(),
+        &paths.binary()
+    ));
 }
 
 #[tokio::test]

@@ -114,7 +114,7 @@ impl BinaryManager {
         logger: &Logger,
     ) -> Result<BinaryMetadata, BinaryError> {
         let verified = download_and_verify(client, url, digest, &self.paths.bin_dir).await?;
-        self.install_archive(verified.path(), asset, digest, true, logger)
+        self.install_archive(verified.path(), asset, true, logger)
             .await
     }
 }
@@ -287,9 +287,21 @@ fn proxy_client(url: &str) -> Result<Client, BinaryError> {
         .map_err(network_error)
 }
 
+pub(super) fn validate_https_url(url: &str) -> Result<(), BinaryError> {
+    let parsed =
+        url::Url::parse(url).map_err(|_| BinaryError::Network("invalid URL".to_string()))?;
+    if parsed.scheme() != "https" {
+        return Err(BinaryError::Network(
+            "downloaded URL must use HTTPS".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 async fn https_get(client: &Client, url: &str) -> Result<reqwest::Response, BinaryError> {
     let mut current = url.to_string();
     for _ in 0..=MAX_DOWNLOAD_REDIRECTS {
+        validate_https_url(&current)?;
         let response = client.get(&current).send().await.map_err(network_error)?;
         if !response.status().is_redirection() {
             return Ok(response);
@@ -365,7 +377,6 @@ async fn fetch_latest_release(client: &Client, api: &str) -> Result<ReleaseAsset
     if !status.is_success() {
         return Err(BinaryError::Http(status.as_u16()));
     }
-    crate::http_body::ensure_https(&response).map_err(BinaryError::Network)?;
     let bytes = crate::http_body::read_limited(response, crate::http_body::JSON_BODY_LIMIT)
         .await
         .map_err(BinaryError::Network)?;
@@ -440,11 +451,6 @@ async fn download_and_verify(
     let status = response.status();
     if !status.is_success() {
         return Err(BinaryError::Http(status.as_u16()));
-    }
-    if response.url().scheme() != "https" {
-        return Err(BinaryError::Network(
-            "download redirected to a non-HTTPS URL".to_string(),
-        ));
     }
     let (asset, file) = TempAsset::create(dir)?;
     let mut writer = BufWriter::new(file);

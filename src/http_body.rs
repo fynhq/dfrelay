@@ -16,11 +16,3 @@ pub(crate) async fn read_limited(mut response: Response, max: usize) -> Result<V
     }
     Ok(bytes)
 }
-
-pub(crate) fn ensure_https(response: &Response) -> Result<(), String> {
-    if response.url().scheme() == "https" {
-        Ok(())
-    } else {
-        Err("response redirected to a non-HTTPS URL".to_string())
-    }
-}

@@ -158,6 +158,9 @@ fn redirect_targets_must_stay_on_https() {
     assert_eq!(target, "https://github.com/releases/download/v1/x.tar.gz");
     assert!(redirect_target("https://github.com/a", "http://mirror.example/x").is_err());
     assert!(redirect_target("https://github.com/a", "https://cdn.example/x").is_ok());
+    assert!(validate_https_url("https://github.com/a").is_ok());
+    assert!(validate_https_url("http://github.com/a").is_err());
+    assert!(validate_https_url("file:///etc/passwd").is_err());
 }
 
 #[test]

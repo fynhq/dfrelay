@@ -1,7 +1,6 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +33,10 @@ pub struct BinaryMetadata {
 struct InstallJournal {
     old_metadata: Option<String>,
     new_metadata: BinaryMetadata,
+    #[serde(default)]
+    old_binary_sha256: Option<String>,
+    #[serde(default)]
+    new_binary_sha256: Option<String>,
     old_size: Option<u64>,
     new_size: u64,
 }
@@ -99,14 +102,10 @@ struct TempAsset {
     path: PathBuf,
 }
 
-static ASSET_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 impl TempAsset {
     fn create(dir: &Path) -> io::Result<(Self, fs::File)> {
         fsutil::ensure_owned_private_dir(dir)?;
-        let counter = ASSET_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!(".asset-{}.{}.tmp", std::process::id(), counter));
-        let file = fsutil::open_private_file(&path, false)?;
+        let (path, file) = fsutil::create_temp_private_file(dir, "asset")?;
         Ok((Self { path }, file))
     }
 

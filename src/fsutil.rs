@@ -131,7 +131,7 @@ where
 
 // SECURITY: create the temporary file exclusively so a pre-existing entry at a
 // predictable name can never be truncated or followed through a symlink.
-fn create_temp_private_file(parent: &Path, name: &str) -> io::Result<(PathBuf, File)> {
+pub fn create_temp_private_file(parent: &Path, name: &str) -> io::Result<(PathBuf, File)> {
     for _ in 0..8 {
         let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let temp = parent.join(format!(".{name}.{}.{counter}.tmp", std::process::id()));

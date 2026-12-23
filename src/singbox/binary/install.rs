@@ -1,5 +1,5 @@
 use super::download::{extract_zip_to, run_cli_check};
-use super::version::{file_sha256, metadata_matches_binary, read_sidecar_checksum, sha256_file};
+use super::version::{metadata_matches_binary, read_sidecar_checksum, sha256_file};
 use super::*;
 
 use std::io::{BufReader, BufWriter, Write};
@@ -19,7 +19,7 @@ impl BinaryManager {
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if name.starts_with(".asset-") && name.ends_with(".tmp") {
+            if name.starts_with(".asset") && name.ends_with(".tmp") {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -88,14 +88,7 @@ impl BinaryManager {
         }
         let (temp, actual_version) = self.prepare_temp_binary(path, path).await?;
         let verified = checksum.is_some();
-        let metadata = self.install_temp_binary(
-            &temp,
-            &actual_version,
-            path,
-            checksum.as_deref(),
-            verified,
-            logger,
-        )?;
+        let metadata = self.install_temp_binary(&temp, &actual_version, path, verified, logger)?;
         logger.app(
             LogLevel::Info,
             format!(
@@ -125,18 +118,40 @@ impl BinaryManager {
             fs::read_to_string(self.paths.previous_binary_metadata()).ok();
         let previous_metadata = self.previous_metadata();
         let had_current = target.exists();
-        let metadata = previous_metadata
-            .filter(|metadata| metadata.version == version)
-            .unwrap_or_else(|| self.minimal_metadata(&version));
+        let new_target_sha256 = sha256_file(&previous).map_err(|err| {
+            BinaryError::Io(io::Error::new(
+                err.kind(),
+                format!("cannot hash the previous sing-box binary: {err}"),
+            ))
+        })?;
+        let metadata = match previous_metadata.as_ref() {
+            Some(metadata)
+                if metadata.version == version && metadata_matches_binary(metadata, &previous) =>
+            {
+                metadata.clone()
+            }
+            Some(metadata) if metadata.version == version => BinaryMetadata {
+                sha256: Some(new_target_sha256.clone()),
+                verified: false,
+                ..metadata.clone()
+            },
+            _ => self.minimal_metadata(&version, &new_target_sha256),
+        };
         let new_version_metadata = serde_json::to_string_pretty(&metadata)
             .map_err(|err| BinaryError::Version(err.to_string()))?;
-        let new_target_sha256 = file_sha256(&previous).ok_or_else(|| {
-            BinaryError::Io(io::Error::other("cannot hash the previous sing-box binary"))
-        })?;
+        let archived_current_metadata = if had_current {
+            let normalized = self.metadata().and_then(|metadata| {
+                normalized_metadata_for_binary(&metadata, &target)
+                    .and_then(|metadata| serde_json::to_string_pretty(&metadata).ok())
+            });
+            normalized.or(current_metadata.clone())
+        } else {
+            None
+        };
         self.write_rollback_journal(&RollbackJournal {
             new_target_sha256,
             new_version_metadata,
-            new_previous_metadata: current_metadata.clone(),
+            new_previous_metadata: archived_current_metadata.clone(),
         })?;
 
         // RELIABILITY: from here on a guard restores both binaries and both metadata files
@@ -160,7 +175,7 @@ impl BinaryManager {
             return Err(guard.fail(err.into()));
         }
 
-        let write_previous = match current_metadata.as_deref() {
+        let write_previous = match archived_current_metadata.as_deref() {
             Some(text) => fsutil::write_private_atomic(&guard.previous_metadata, text.as_bytes()),
             None => remove_file_if_exists(&guard.previous_metadata),
         };
@@ -182,7 +197,6 @@ impl BinaryManager {
         &self,
         archive: &Path,
         asset: &ReleaseAsset,
-        digest: &str,
         verified: bool,
         logger: &Logger,
     ) -> Result<BinaryMetadata, BinaryError> {
@@ -196,14 +210,7 @@ impl BinaryManager {
                 actual: version,
             });
         }
-        self.install_temp_binary(
-            &temp,
-            &version,
-            Path::new(&asset.url),
-            Some(digest),
-            verified,
-            logger,
-        )
+        self.install_temp_binary(&temp, &version, Path::new(&asset.url), verified, logger)
     }
 
     async fn prepare_temp_binary(
@@ -256,8 +263,6 @@ impl BinaryManager {
     }
 
     // Stream the archive entry straight to disk; only buffers stay resident.
-
-    // Stream the archive entry straight to disk; only buffers stay resident.
     pub(super) fn extract_temp_binary(
         &self,
         name: &Path,
@@ -307,7 +312,6 @@ impl BinaryManager {
     }
 
     #[cfg(test)]
-    #[cfg(test)]
     pub(super) fn write_temp_binary(&self, bytes: &[u8]) -> Result<PathBuf, BinaryError> {
         fsutil::ensure_owned_private_dir(&self.paths.bin_dir)?;
         let temp = self.paths.bin_dir.join("sing-box.new");
@@ -321,7 +325,6 @@ impl BinaryManager {
         temp: &Path,
         version: &str,
         source: &Path,
-        sha256: Option<&str>,
         verified: bool,
         logger: &Logger,
     ) -> Result<BinaryMetadata, BinaryError> {
@@ -332,13 +335,15 @@ impl BinaryManager {
 
         let current_metadata = fs::read_to_string(self.paths.binary_metadata()).ok();
         let had_target = target.is_file();
+        let old_binary_sha256 = had_target.then(|| sha256_file(&target).ok()).flatten();
+        let new_binary_sha256 = sha256_file(temp)?;
         let staging = self.paths.bin_dir.join("sing-box.swap");
         let old_size = fs::metadata(&target).ok().map(|metadata| metadata.len());
         let new_size = fs::metadata(temp)?.len();
         let metadata = BinaryMetadata {
             version: version.to_string(),
             source: source.display().to_string(),
-            sha256: sha256.map(str::to_string),
+            sha256: Some(new_binary_sha256.clone()),
             installed_at: ZonedDateTime::now()
                 .strftime("%Y-%m-%d %H:%M:%S")
                 .to_string(),
@@ -347,6 +352,8 @@ impl BinaryManager {
         self.write_install_journal(&InstallJournal {
             old_metadata: current_metadata.clone(),
             new_metadata: metadata.clone(),
+            old_binary_sha256,
+            new_binary_sha256: Some(new_binary_sha256),
             old_size,
             new_size,
         })?;
@@ -391,9 +398,6 @@ impl BinaryManager {
         self.remove_install_journal();
         Ok(metadata)
     }
-
-    // RELIABILITY: the new current binary stays installed even when archiving the previous
-    // one fails; the older previous binary is only replaced after its archive metadata is saved.
 
     // RELIABILITY: the new current binary stays installed even when archiving the previous
     // one fails; the older previous binary is only replaced after its archive metadata is saved.
@@ -470,7 +474,8 @@ impl BinaryManager {
             }
             return;
         }
-        let swapped = file_sha256(target).is_some_and(|sha| sha == journal.new_target_sha256);
+        let swapped = sha256_file(target)
+            .is_ok_and(|sha| sha.eq_ignore_ascii_case(&journal.new_target_sha256));
         if swapped {
             if !previous.is_file() && staging_exists {
                 let _ = fs::rename(staging, previous);
@@ -569,17 +574,32 @@ impl BinaryManager {
         Ok(())
     }
 
-    fn minimal_metadata(&self, version: &str) -> BinaryMetadata {
+    fn minimal_metadata(&self, version: &str, sha256: &str) -> BinaryMetadata {
         BinaryMetadata {
             version: version.to_string(),
             source: "rollback".to_string(),
-            sha256: None,
+            sha256: Some(sha256.to_string()),
             installed_at: ZonedDateTime::now()
                 .strftime("%Y-%m-%d %H:%M:%S")
                 .to_string(),
             verified: false,
         }
     }
+}
+
+fn normalized_metadata_for_binary(
+    metadata: &BinaryMetadata,
+    binary: &Path,
+) -> Option<BinaryMetadata> {
+    if metadata_matches_binary(metadata, binary) {
+        return Some(metadata.clone());
+    }
+    let sha256 = sha256_file(binary).ok()?;
+    Some(BinaryMetadata {
+        sha256: Some(sha256),
+        verified: false,
+        ..metadata.clone()
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -738,6 +758,16 @@ fn remove_file_if_exists(path: &Path) -> io::Result<()> {
 }
 
 fn journal_target_is_new(target: &Path, journal: &InstallJournal) -> bool {
+    let actual = sha256_file(target).ok();
+    if hash_matches(journal.old_binary_sha256.as_deref(), actual.as_deref()) {
+        return false;
+    }
+    if hash_matches(journal.new_binary_sha256.as_deref(), actual.as_deref()) {
+        return true;
+    }
+    if journal.old_binary_sha256.is_some() || journal.new_binary_sha256.is_some() {
+        return false;
+    }
     if let Some(old) = journal
         .old_metadata
         .as_deref()
@@ -763,6 +793,16 @@ fn journal_target_is_new(target: &Path, journal: &InstallJournal) -> bool {
 }
 
 fn journal_target_is_old(target: &Path, journal: &InstallJournal) -> bool {
+    let actual = sha256_file(target).ok();
+    if hash_matches(journal.old_binary_sha256.as_deref(), actual.as_deref()) {
+        return true;
+    }
+    if hash_matches(journal.new_binary_sha256.as_deref(), actual.as_deref()) {
+        return false;
+    }
+    if journal.old_binary_sha256.is_some() || journal.new_binary_sha256.is_some() {
+        return false;
+    }
     if let Some(old) = journal
         .old_metadata
         .as_deref()
@@ -775,4 +815,9 @@ fn journal_target_is_old(target: &Path, journal: &InstallJournal) -> bool {
     journal.new_metadata.sha256.is_none()
         && journal.old_size.is_some()
         && fs::metadata(target).map(|metadata| metadata.len()).ok() == journal.old_size
+}
+
+fn hash_matches(expected: Option<&str>, actual: Option<&str>) -> bool {
+    expected
+        .is_some_and(|expected| actual.is_some_and(|actual| actual.eq_ignore_ascii_case(expected)))
 }
