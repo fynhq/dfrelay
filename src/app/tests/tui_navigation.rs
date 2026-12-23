@@ -447,6 +447,8 @@ async fn connections_cursor_follows_id_and_disappears_with_the_connection() {
     let epoch = app.proxy_runtime.epoch;
     app.handle_event(AppEvent::Connections {
         epoch,
+        sampled_at: Instant::now(),
+        seq: 1,
         snapshot: ConnectionsSnapshot {
             total_connections: 2,
             connections: vec![connection("a"), connection("b")],
@@ -459,6 +461,8 @@ async fn connections_cursor_follows_id_and_disappears_with_the_connection() {
 
     app.handle_event(AppEvent::Connections {
         epoch,
+        sampled_at: Instant::now(),
+        seq: 2,
         snapshot: ConnectionsSnapshot {
             total_connections: 2,
             connections: vec![connection("b"), connection("a")],
@@ -471,6 +475,8 @@ async fn connections_cursor_follows_id_and_disappears_with_the_connection() {
 
     app.handle_event(AppEvent::Connections {
         epoch,
+        sampled_at: Instant::now(),
+        seq: 3,
         snapshot: ConnectionsSnapshot {
             total_connections: 1,
             connections: vec![connection("a")],

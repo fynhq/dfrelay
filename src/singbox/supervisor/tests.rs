@@ -202,7 +202,7 @@ async fn starts_and_stops_a_fake_sing_box() {
     };
     let logger = Logger::new(&paths.logs_dir, LogLevel::Info, LogLevel::Info).unwrap();
 
-    let proxy = start(&paths, &config, &[test_node()], &logger, None)
+    let mut proxy = start(&paths, &config, &[test_node()], &logger, None)
         .await
         .unwrap();
     assert_eq!(proxy.port, port);
@@ -211,7 +211,27 @@ async fn starts_and_stops_a_fake_sing_box() {
     assert!(proxy.pid > 0);
     assert!(paths.runtime_config().is_file());
 
-    stop(proxy, &logger).await;
+    assert_eq!(stop(&mut proxy, &logger).await, StopOutcome::Confirmed);
+}
+
+#[cfg(unix)]
+#[test]
+fn child_signal_without_verified_identity_refuses_to_signal() {
+    let mut child = StdCommand::new("sleep").arg("30").spawn().unwrap();
+    let pid = child.id();
+    let signal = ChildSignal {
+        pid,
+        #[cfg(target_os = "linux")]
+        pidfd: -1,
+        start_time: None,
+    };
+
+    let err = signal.terminate().unwrap_err();
+
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(child.try_wait().unwrap().is_none());
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[cfg(unix)]

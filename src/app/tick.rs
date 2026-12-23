@@ -47,20 +47,11 @@ impl App {
         }
         if let Some(status) = crashed {
             self.invalidate_proxy_generations();
-            self.proxy_runtime.proxy = None;
-            if let Some(task) = self.proxy_runtime.metrics_task.take() {
-                task.abort();
-            }
             self.proxy_runtime.status = ProxyStatus::Failed;
-            self.proxy_runtime.active_plan_verified = false;
-            self.proxy_runtime.last_canary_at = None;
-            self.selection_state.pending_auto_start = false;
-            self.proxy_runtime.stable_reset_at = None;
-            self.proxy_runtime.topology.clear();
+            self.proxy_runtime.restart_phase = RestartPhase::Idle;
+            self.clear_proxy_runtime_terminal();
             self.ui_state.last_error =
                 Some(format!("{}: {status}", self.text().msg_singbox_exited));
-            self.proxy_runtime.started_at = None;
-            self.reset_metrics();
             self.logger.app(
                 LogLevel::Error,
                 format!("sing-box exited unexpectedly: {status}"),
@@ -125,6 +116,9 @@ impl App {
             if self.metrics_state.last_proxy_ips.elapsed() >= interval {
                 self.refresh_proxy_ips();
             }
+        }
+        if self.check_recovery_timeout(Instant::now()) {
+            changed = true;
         }
         self.maybe_probe_health();
         self.maybe_watchdog();

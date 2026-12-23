@@ -1,114 +1,98 @@
 use super::*;
 
-#[allow(clippy::too_many_arguments)]
-async fn process_connections_result(
-    result: Result<ConnectionsSnapshot, ClashError>,
-    epoch: u64,
-    tx: &Sender<AppEvent>,
-    viewer_active: &AtomicBool,
-    last_connection_error: &mut Option<String>,
-    clash_api_label: &str,
-    interval: &mut Duration,
-) -> bool {
-    match result {
-        Ok(snapshot) => {
-            *last_connection_error = None;
-            if snapshot.total_connections == 0 && !viewer_active.load(Ordering::Relaxed) {
-                *interval = IDLE_METRICS_INTERVAL;
-            }
-            tx.send(AppEvent::Connections { epoch, snapshot })
-                .await
-                .is_ok()
-        }
-        Err(err) => {
-            report_clash_error(tx, clash_api_label, last_connection_error, err).await;
-            true
-        }
-    }
-}
-
 impl App {
     pub(super) fn start_metrics(&mut self, epoch: u64, client: ClashClient) {
-        if let Some(task) = self.proxy_runtime.metrics_task.take() {
-            task.abort();
-        }
-        let tx = self.events_tx.clone();
+        self.abort_metrics_tasks();
+        self.metrics_state.last_connections_seq = 0;
+        self.metrics_state.last_proxies_seq = 0;
         self.logger.app(
             LogLevel::Info,
             format!("{}: {}", self.text().msg_clash_api, client.base_url()),
         );
         let clash_api_label = self.text().msg_clash_api;
         let viewer_active = self.metrics_state.viewer_active.clone();
-        let metrics_wake = self.metrics_state.metrics_wake.clone();
-        let proxies_refresh = self.metrics_state.proxies_refresh.clone();
-        self.proxy_runtime.metrics_task = Some(self.spawn_guarded_handle(
-            BackgroundTask::Metrics,
-            async move {
-                let mut next_proxies = Instant::now();
-                let mut last_connection_error: Option<String> = None;
-                let mut last_proxy_error: Option<String> = None;
-                loop {
-                    let mut interval = Duration::from_secs(1);
-                    let proxies_due = Instant::now() >= next_proxies
-                        || proxies_refresh.swap(false, Ordering::Relaxed);
-                    if proxies_due {
-                        let (connections, proxies) =
-                            tokio::join!(client.connections(), client.proxies());
-                        if !process_connections_result(
-                            connections,
-                            epoch,
-                            &tx,
-                            &viewer_active,
-                            &mut last_connection_error,
-                            clash_api_label,
-                            &mut interval,
-                        )
-                        .await
+        let connections_wake = self.metrics_state.connections_wake.clone();
+        let proxies_wake = self.metrics_state.proxies_wake.clone();
+        let connections_seq = self.metrics_state.sample_seq.clone();
+        let proxies_seq = self.metrics_state.sample_seq.clone();
+        let connections_tx = self.events_tx.clone();
+        let proxies_tx = self.events_tx.clone();
+        let connections_client = client.clone();
+        let connections_task = self.spawn_guarded_handle(BackgroundTask::Metrics, async move {
+            let mut last_error: Option<String> = None;
+            loop {
+                let sampled_at = Instant::now();
+                let seq = connections_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let interval = match connections_client.connections().await {
+                    Ok(snapshot) => {
+                        last_error = None;
+                        let interval = if snapshot.total_connections == 0
+                            && !viewer_active.load(Ordering::Relaxed)
+                        {
+                            IDLE_METRICS_INTERVAL
+                        } else {
+                            Duration::from_secs(1)
+                        };
+                        if connections_tx
+                            .send(AppEvent::Connections {
+                                epoch,
+                                sampled_at,
+                                seq,
+                                snapshot,
+                            })
+                            .await
+                            .is_err()
                         {
                             break;
                         }
-                        match proxies {
-                            Ok(snapshot) => {
-                                last_proxy_error = None;
-                                if tx
-                                    .send(AppEvent::Proxies { epoch, snapshot })
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Err(err) => {
-                                report_clash_error(
-                                    &tx,
-                                    clash_api_label,
-                                    &mut last_proxy_error,
-                                    err,
-                                )
-                                .await;
-                            }
-                        }
-                        next_proxies = Instant::now() + PROXIES_REFRESH_INTERVAL;
-                    } else if !process_connections_result(
-                        client.connections().await,
-                        epoch,
-                        &tx,
-                        &viewer_active,
-                        &mut last_connection_error,
-                        clash_api_label,
-                        &mut interval,
-                    )
-                    .await
-                    {
-                        break;
+                        interval
                     }
-                    tokio::select! {
-                        _ = tokio::time::sleep(interval) => {}
-                        _ = metrics_wake.notified() => {}
+                    Err(err) => {
+                        report_clash_error(&connections_tx, clash_api_label, &mut last_error, err)
+                            .await;
+                        Duration::from_secs(1)
+                    }
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(interval) => {}
+                    _ = connections_wake.notified() => {}
+                }
+            }
+        });
+        let proxies_task = self.spawn_guarded_handle(BackgroundTask::Metrics, async move {
+            let mut last_error: Option<String> = None;
+            loop {
+                let sampled_at = Instant::now();
+                let seq = proxies_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                match client.proxies().await {
+                    Ok(snapshot) => {
+                        last_error = None;
+                        if proxies_tx
+                            .send(AppEvent::Proxies {
+                                epoch,
+                                sampled_at,
+                                seq,
+                                snapshot,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        report_clash_error(&proxies_tx, clash_api_label, &mut last_error, err)
+                            .await;
                     }
                 }
-            },
-        ));
+                tokio::select! {
+                    _ = tokio::time::sleep(PROXIES_REFRESH_INTERVAL) => {}
+                    _ = proxies_wake.notified() => {}
+                }
+            }
+        });
+        self.proxy_runtime.metrics_connections_task = Some(connections_task);
+        self.proxy_runtime.metrics_proxies_task = Some(proxies_task);
     }
 
     pub(super) fn maybe_restart_metrics_task(&mut self) {
@@ -121,9 +105,14 @@ impl App {
         };
         let stopped = self
             .proxy_runtime
-            .metrics_task
+            .metrics_connections_task
             .as_ref()
-            .is_none_or(|task| task.is_finished());
+            .is_none_or(|task| task.is_finished())
+            || self
+                .proxy_runtime
+                .metrics_proxies_task
+                .as_ref()
+                .is_none_or(|task| task.is_finished());
         if !stopped {
             return;
         }
@@ -175,20 +164,28 @@ impl App {
             ),
         };
         self.spawn_guarded(BackgroundTask::ProxyIps, async move {
-            let (v4, v6) = tokio::join!(
-                netinfo::fetch_proxy_ip(&v4_url, &proxy_url),
-                netinfo::fetch_proxy_ip(&v6_url, &proxy_url)
-            );
-            let mut ips = Vec::new();
-            let mut errors = Vec::new();
-            match v4 {
-                Ok(ip) => ips.push(format!("v4 {ip}")),
-                Err(err) => errors.push(format!("v4 {err}")),
-            }
-            match v6 {
-                Ok(ip) => ips.push(format!("v6 {ip}")),
-                Err(err) => errors.push(format!("v6 {err}")),
-            }
+            let result = catch_panic(async {
+                let (v4, v6) = tokio::join!(
+                    netinfo::fetch_proxy_ip(&v4_url, &proxy_url),
+                    netinfo::fetch_proxy_ip(&v6_url, &proxy_url)
+                );
+                let mut ips = Vec::new();
+                let mut errors = Vec::new();
+                match v4 {
+                    Ok(ip) => ips.push(format!("v4 {ip}")),
+                    Err(err) => errors.push(format!("v4 {err}")),
+                }
+                match v6 {
+                    Ok(ip) => ips.push(format!("v6 {ip}")),
+                    Err(err) => errors.push(format!("v6 {err}")),
+                }
+                (ips, errors)
+            })
+            .await;
+            let (ips, errors) = match result {
+                Ok(result) => result,
+                Err(message) => (Vec::new(), vec![message]),
+            };
             let _ = tx.send(AppEvent::ProxyIps { epoch, ips, errors }).await;
         });
     }
@@ -211,7 +208,22 @@ impl App {
         let label = self.text().msg_node_delay;
         let tx = self.events_tx.clone();
         self.spawn_guarded(BackgroundTask::DelayTest, async move {
-            let result = client.delay(&tag, &test_url).await;
+            let result = match catch_panic(client.delay(&tag, &test_url)).await {
+                Ok(result) => result,
+                Err(message) => {
+                    let _ = tx
+                        .send(AppEvent::NodeDelay {
+                            epoch,
+                            tag,
+                            delay: None,
+                            failed: false,
+                            clear_testing: true,
+                        })
+                        .await;
+                    let _ = tx.send(AppEvent::ErrorNotice(message)).await;
+                    return;
+                }
+            };
             let failed = matches!(health_outcome(&result), HealthOutcome::Failed);
             match result {
                 Ok(delay) => {
@@ -281,30 +293,51 @@ impl App {
         self.metrics_state.last_delay_sweep = Some(Instant::now());
         self.metrics_state.delay_testing = tags.iter().cloned().collect();
         self.spawn_guarded(BackgroundTask::DelaySweep, async move {
-            for chunk in tags.chunks(DELAY_TEST_CONCURRENCY) {
-                let mut tasks = JoinSet::new();
-                for tag in chunk.iter().cloned() {
-                    let client = client.clone();
-                    let test_url = test_url.clone();
-                    tasks.spawn(async move {
-                        let result = client.delay(&tag, &test_url).await;
-                        let failed = matches!(health_outcome(&result), HealthOutcome::Failed);
-                        (tag, result.ok(), failed)
-                    });
-                }
-                while let Some(result) = tasks.join_next().await {
-                    if let Ok((tag, delay, failed)) = result {
-                        let _ = tx
-                            .send(AppEvent::NodeDelay {
-                                epoch,
-                                tag,
-                                delay,
-                                failed,
-                                clear_testing: true,
-                            })
-                            .await;
+            let result = catch_panic(async {
+                for chunk in tags.chunks(DELAY_TEST_CONCURRENCY) {
+                    let mut tasks = JoinSet::new();
+                    for tag in chunk.iter().cloned() {
+                        let client = client.clone();
+                        let test_url = test_url.clone();
+                        tasks.spawn(async move {
+                            let result = match catch_panic(client.delay(&tag, &test_url)).await {
+                                Ok(result) => result,
+                                Err(message) => return (tag, None, false, Some(message)),
+                            };
+                            let failed = matches!(health_outcome(&result), HealthOutcome::Failed);
+                            (tag, result.ok(), failed, None)
+                        });
+                    }
+                    while let Some(result) = tasks.join_next().await {
+                        match result {
+                            Ok((tag, delay, failed, panic_message)) => {
+                                if let Some(message) = panic_message {
+                                    let _ = tx.send(AppEvent::ErrorNotice(message)).await;
+                                }
+                                let _ = tx
+                                    .send(AppEvent::NodeDelay {
+                                        epoch,
+                                        tag,
+                                        delay,
+                                        failed,
+                                        clear_testing: true,
+                                    })
+                                    .await;
+                            }
+                            Err(err) => {
+                                let _ = tx
+                                    .send(AppEvent::ErrorNotice(format!(
+                                        "delay sweep task panicked: {err}"
+                                    )))
+                                    .await;
+                            }
+                        }
                     }
                 }
+            })
+            .await;
+            if let Err(message) = result {
+                let _ = tx.send(AppEvent::ErrorNotice(message)).await;
             }
             let _ = tx.send(AppEvent::NodeDelaySweepDone { epoch }).await;
         });
@@ -344,11 +377,21 @@ impl App {
         self.reset_health_state();
     }
 
-    pub(super) fn handle_connections(&mut self, epoch: u64, snapshot: ConnectionsSnapshot) {
+    pub(super) fn handle_connections(
+        &mut self,
+        epoch: u64,
+        sampled_at: Instant,
+        seq: u64,
+        snapshot: ConnectionsSnapshot,
+    ) {
         if epoch != self.proxy_runtime.epoch {
             return;
         }
-        let now = Instant::now();
+        if seq <= self.metrics_state.last_connections_seq {
+            return;
+        }
+        self.metrics_state.last_connections_seq = seq;
+        let now = sampled_at;
         if let Some((up, down, at)) = self.metrics_state.last_totals {
             let seconds = now.duration_since(at).as_secs_f64();
             if seconds >= 0.2 {
@@ -390,17 +433,31 @@ impl App {
         }
     }
 
-    pub(super) fn handle_proxies(&mut self, epoch: u64, snapshot: ProxiesSnapshot) {
+    pub(super) fn handle_proxies(
+        &mut self,
+        epoch: u64,
+        sampled_at: Instant,
+        seq: u64,
+        snapshot: ProxiesSnapshot,
+    ) {
         if epoch != self.proxy_runtime.epoch {
             return;
         }
-        let now = Instant::now();
-        self.health.last_proxies_at = Some(now);
-        self.metrics_state.metrics.selection = snapshot.selection;
-        for (tag, delay) in snapshot.node_delays {
+        if seq <= self.metrics_state.last_proxies_seq {
+            return;
+        }
+        self.metrics_state.last_proxies_seq = seq;
+        self.health.last_proxies_at = Some(sampled_at);
+        let ProxiesSnapshot {
+            selection,
+            node_delays,
+        } = snapshot;
+        self.metrics_state.metrics.selection = selection.clone();
+        for (tag, delay) in node_delays {
             self.metrics_state.node_delays.insert(tag, delay);
         }
-        self.observe_selection_change(now);
+        self.confirm_recovery_from_proxies(sampled_at, &selection);
+        self.observe_selection_change(sampled_at);
         self.sort_nodes_if_visible();
     }
 }

@@ -36,10 +36,10 @@ impl App {
         let config = self.config.clone();
         let tx = self.events_tx.clone();
         self.spawn_guarded(BackgroundTask::BinaryUpdateCheck, async move {
-            let result = manager
-                .latest_version(&config)
-                .await
-                .map_err(|err| err.to_string());
+            let result = match catch_panic(manager.latest_version(&config)).await {
+                Ok(result) => result.map_err(|err| err.to_string()),
+                Err(message) => Err(message),
+            };
             let _ = tx.send(AppEvent::UpdateCheckDone(result)).await;
         });
     }
@@ -72,16 +72,16 @@ impl App {
         let logger = self.logger.clone();
         let tx = self.events_tx.clone();
         self.spawn_guarded(BackgroundTask::BinaryRollback, async move {
-            let result = manager
-                .rollback(&logger)
-                .await
-                .map_err(|err| err.to_string());
+            let result = match catch_panic(manager.rollback(&logger)).await {
+                Ok(result) => result.map_err(|err| err.to_string()),
+                Err(message) => Err(message),
+            };
             let _ = tx.send(AppEvent::RollbackDone(result)).await;
         });
     }
 
     pub(super) fn start_download(&mut self) {
-        if self.binary_state.setup.downloading || self.binary_state.install_in_flight {
+        if self.binary_state.setup.downloading || self.binary_state.setup.installing {
             return;
         }
         if self.binary_state.setup.rollback_in_flight {
@@ -109,16 +109,16 @@ impl App {
         let manager = self.binary_manager.clone();
         let tx = self.events_tx.clone();
         self.spawn_guarded(BackgroundTask::BinaryDownload, async move {
-            let result = manager
-                .download_latest(&config, &logger)
-                .await
-                .map_err(|err| err.to_string());
+            let result = match catch_panic(manager.download_latest(&config, &logger)).await {
+                Ok(result) => result.map_err(|err| err.to_string()),
+                Err(message) => Err(message),
+            };
             let _ = tx.send(AppEvent::DownloadDone(result)).await;
         });
     }
 
     pub(super) fn install_selected(&mut self) {
-        if self.binary_state.setup.downloading || self.binary_state.install_in_flight {
+        if self.binary_state.setup.downloading || self.binary_state.setup.installing {
             return;
         }
         if self.binary_state.setup.rollback_in_flight {
@@ -139,7 +139,6 @@ impl App {
             return;
         }
         self.binary_state.setup.pending_install = None;
-        self.binary_state.install_in_flight = true;
         self.binary_state.setup.installing = true;
         self.binary_state.setup.message = None;
         let manager = self.binary_manager.clone();
@@ -147,10 +146,10 @@ impl App {
         let tx = self.events_tx.clone();
         let path = candidate.path.clone();
         self.spawn_guarded(BackgroundTask::BinaryInstall, async move {
-            let result = manager
-                .install_from_inbox(&path, &logger)
-                .await
-                .map_err(|err| err.to_string());
+            let result = match catch_panic(manager.install_from_inbox(&path, &logger)).await {
+                Ok(result) => result.map_err(|err| err.to_string()),
+                Err(message) => Err(message),
+            };
             let _ = tx.send(AppEvent::InstallDone(result)).await;
         });
     }
@@ -180,7 +179,6 @@ impl App {
     }
 
     pub(super) fn handle_install_done(&mut self, result: Result<BinaryMetadata, String>) {
-        self.binary_state.install_in_flight = false;
         self.binary_state.setup.installing = false;
         match result {
             Ok(metadata) => {

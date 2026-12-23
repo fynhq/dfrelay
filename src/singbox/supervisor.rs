@@ -30,6 +30,12 @@ pub struct ClashApiInfo {
     pub secret: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopOutcome {
+    Confirmed,
+    Unconfirmed,
+}
+
 pub struct RunningProxy {
     pub child: Child,
     pub pid: u32,
@@ -185,12 +191,14 @@ pub async fn start(
     }
 
     if let Err(err) = wait_healthy(port, &mut child).await {
-        let _ = child.kill().await;
-        remove_child_state(state_path.as_deref());
-        for task in log_tasks {
-            task.abort();
-        }
-        logger.singbox(LogLevel::Error, format!("startup failed: {err}"));
+        abort_startup(
+            &mut child,
+            state_path.as_deref(),
+            &mut log_tasks,
+            logger,
+            err.to_string(),
+        )
+        .await;
         return Err(err);
     }
     let clash = ClashApiInfo {
@@ -200,12 +208,14 @@ pub async fn start(
     let clash_client = match wait_clash_ready(&clash).await {
         Ok(client) => client,
         Err(err) => {
-            let _ = child.kill().await;
-            remove_child_state(state_path.as_deref());
-            for task in log_tasks {
-                task.abort();
-            }
-            logger.singbox(LogLevel::Error, format!("startup failed: {err}"));
+            abort_startup(
+                &mut child,
+                state_path.as_deref(),
+                &mut log_tasks,
+                logger,
+                err.to_string(),
+            )
+            .await;
             return Err(err);
         }
     };
@@ -216,12 +226,14 @@ pub async fn start(
     let egress_verified = match verify_egress(port, lan_auth.as_ref(), &targets).await {
         Ok(verified) => verified,
         Err(err) => {
-            let _ = child.kill().await;
-            remove_child_state(state_path.as_deref());
-            for task in log_tasks {
-                task.abort();
-            }
-            logger.singbox(LogLevel::Error, format!("startup failed: {err}"));
+            abort_startup(
+                &mut child,
+                state_path.as_deref(),
+                &mut log_tasks,
+                logger,
+                err.clone(),
+            )
+            .await;
             return Err(SupervisorError::Health(err));
         }
     };
@@ -248,7 +260,22 @@ pub async fn start(
     })
 }
 
-pub async fn stop(mut proxy: RunningProxy, logger: &Logger) {
+async fn abort_startup(
+    child: &mut Child,
+    state_path: Option<&Path>,
+    log_tasks: &mut Vec<JoinHandle<()>>,
+    logger: &Logger,
+    message: String,
+) {
+    let _ = child.kill().await;
+    remove_child_state(state_path);
+    for task in log_tasks.drain(..) {
+        task.abort();
+    }
+    logger.singbox(LogLevel::Error, format!("startup failed: {message}"));
+}
+
+pub async fn stop(proxy: &mut RunningProxy, logger: &Logger) -> StopOutcome {
     let already_exited = matches!(proxy.child.try_wait(), Ok(Some(_)));
     if !already_exited {
         if let Err(err) = proxy.signal.terminate() {
@@ -269,14 +296,16 @@ pub async fn stop(mut proxy: RunningProxy, logger: &Logger) {
         }
         stopped = matches!(proxy.child.try_wait(), Ok(Some(_)));
     }
-    for task in proxy.log_tasks {
-        task.abort();
-    }
     if stopped {
+        for task in proxy.log_tasks.drain(..) {
+            task.abort();
+        }
         remove_child_state(proxy.state_path.as_deref());
         logger.app(LogLevel::Info, "sing-box stopped");
+        StopOutcome::Confirmed
     } else {
         logger.app(LogLevel::Warn, "sing-box stop unconfirmed");
+        StopOutcome::Unconfirmed
     }
 }
 

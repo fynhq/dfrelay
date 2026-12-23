@@ -87,6 +87,8 @@ const HEALTH_PROBE_STALE: Duration = Duration::from_secs(5);
 const PROXIES_STALE: Duration = Duration::from_secs(10);
 const RECOVERY_NODE_TIMEOUT: Duration = Duration::from_secs(12);
 const RECOVERY_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
+const RECOVERY_CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
+const RECOVERY_ATTEMPT_GRACE: Duration = Duration::from_secs(30);
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const HEALTH_FAILURE_THRESHOLD: u32 = 3;
 const HEALTH_RECOVERY_COOLDOWN: Duration = Duration::from_secs(120);
@@ -214,18 +216,45 @@ fn health_outcome(result: &Result<u64, ClashError>) -> HealthOutcome {
     }
 }
 
-fn recovery_completion_allowed(
-    event_epoch: u64,
-    current_epoch: u64,
-    event_generation: u64,
-    current_generation: u64,
-    status: &ProxyStatus,
-    has_proxy: bool,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecoveryProbeData {
+    pub(crate) healthy: Vec<(String, u64)>,
+    pub(crate) had_node_failure: bool,
+}
+
+pub(crate) enum ProxyStopOutcome {
+    Stopped,
+    Unconfirmed(Box<RunningProxy>),
+}
+
+async fn catch_panic<F>(fut: F) -> Result<F::Output, String>
+where
+    F: std::future::Future,
+{
+    match crate::guard::CatchUnwind::new(fut).await {
+        Ok(output) => Ok(output),
+        Err(payload) => Err(format!(
+            "background task panicked: {}",
+            crate::guard::panic_message(payload.as_ref())
+        )),
+    }
+}
+
+fn recovery_target_matches(
+    target: &RecoveryTarget,
+    trigger: &str,
+    selection: &crate::singbox::clash::ProxySelection,
+    topology: &proxy::RuntimeTopology,
 ) -> bool {
-    event_epoch == current_epoch
-        && event_generation == current_generation
-        && *status == ProxyStatus::Running
-        && has_proxy
+    match target {
+        RecoveryTarget::Node(tag) => selection.selected.as_deref() == Some(tag.as_str()),
+        RecoveryTarget::Auto => {
+            selection.selected.as_deref() == Some(tags::AUTO)
+                && selection.auto_now.as_deref().is_some_and(|current| {
+                    current != trigger && topology.auto_tags.contains(current)
+                })
+        }
+    }
 }
 
 fn choose_recovery_target(
@@ -315,11 +344,12 @@ pub enum AppEvent {
     },
     Subscriptions {
         seq: u64,
-        runtimes: Vec<SubscriptionRuntime>,
+        result: Result<Vec<SubscriptionRuntime>, String>,
     },
     SubscriptionUpdated {
         seq: u64,
-        runtime: SubscriptionRuntime,
+        id: String,
+        result: Result<SubscriptionRuntime, String>,
     },
     DownloadDone(Result<BinaryMetadata, String>),
     InstallDone(Result<BinaryMetadata, String>),
@@ -328,15 +358,20 @@ pub enum AppEvent {
         plan: Box<StartPlan>,
         result: Result<RunningProxy, String>,
     },
-    ProxyStopped {
+    ProxyStopDone {
         epoch: u64,
+        outcome: ProxyStopOutcome,
     },
     Connections {
         epoch: u64,
+        sampled_at: Instant,
+        seq: u64,
         snapshot: ConnectionsSnapshot,
     },
     Proxies {
         epoch: u64,
+        sampled_at: Instant,
+        seq: u64,
         snapshot: ProxiesSnapshot,
     },
     ProxyIps {
@@ -351,20 +386,23 @@ pub enum AppEvent {
     },
     WatchdogPortProbe {
         epoch: u64,
-        ok: bool,
+        result: Result<bool, String>,
     },
     RecoveryProbe {
+        attempt: u64,
         epoch: u64,
         generation: u64,
         trigger: String,
-        healthy: Vec<(String, u64)>,
-        had_node_failure: bool,
+        result: Result<RecoveryProbeData, String>,
     },
-    RecoveryApplied {
+    RecoveryPutDone {
+        attempt: u64,
         epoch: u64,
+        generation: u64,
+        selection_generation: u64,
         target: RecoveryTarget,
         trigger: String,
-        generation: u64,
+        result: Result<(), String>,
     },
     NodeDelay {
         epoch: u64,

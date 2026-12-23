@@ -10,6 +10,8 @@ async fn new_connection_ids_only_flag_new_traffic() {
     let epoch = app.proxy_runtime.epoch;
     app.handle_event(AppEvent::Connections {
         epoch,
+        sampled_at: Instant::now(),
+        seq: 1,
         snapshot: ConnectionsSnapshot {
             total_connections: 1,
             connections: vec![connection("a")],
@@ -22,6 +24,8 @@ async fn new_connection_ids_only_flag_new_traffic() {
     app.health.fast_probe_pending = false;
     app.handle_event(AppEvent::Connections {
         epoch,
+        sampled_at: Instant::now(),
+        seq: 2,
         snapshot: ConnectionsSnapshot {
             total_connections: 1,
             connections: vec![connection("a")],
@@ -33,6 +37,8 @@ async fn new_connection_ids_only_flag_new_traffic() {
 
     app.handle_event(AppEvent::Connections {
         epoch,
+        sampled_at: Instant::now(),
+        seq: 3,
         snapshot: ConnectionsSnapshot {
             total_connections: 2,
             connections: vec![connection("a"), connection("b")],
@@ -61,14 +67,21 @@ async fn connection_ids_beyond_the_cap_do_not_rearm_fast_probes() {
 
     app.handle_event(AppEvent::Connections {
         epoch,
+        sampled_at: Instant::now(),
+        seq: 1,
         snapshot: snapshot.clone(),
     })
     .await;
     assert!(app.health.fast_probe_pending);
 
     app.health.fast_probe_pending = false;
-    app.handle_event(AppEvent::Connections { epoch, snapshot })
-        .await;
+    app.handle_event(AppEvent::Connections {
+        epoch,
+        sampled_at: Instant::now(),
+        seq: 2,
+        snapshot,
+    })
+    .await;
     assert!(
         !app.health.fast_probe_pending,
         "connections beyond the id cap must not look new on every poll"
@@ -82,6 +95,8 @@ async fn metrics_endpoints_have_independent_freshness_and_epochs() {
     assert!(!app.metrics_api_fresh());
     app.handle_event(AppEvent::Connections {
         epoch,
+        sampled_at: Instant::now(),
+        seq: 1,
         snapshot: ConnectionsSnapshot::default(),
     })
     .await;
@@ -89,6 +104,8 @@ async fn metrics_endpoints_have_independent_freshness_and_epochs() {
 
     app.handle_event(AppEvent::Proxies {
         epoch: epoch.wrapping_add(1),
+        sampled_at: Instant::now(),
+        seq: 2,
         snapshot: ProxiesSnapshot::default(),
     })
     .await;
@@ -99,10 +116,58 @@ async fn metrics_endpoints_have_independent_freshness_and_epochs() {
 
     app.handle_event(AppEvent::Proxies {
         epoch,
+        sampled_at: Instant::now(),
+        seq: 3,
         snapshot: ProxiesSnapshot::default(),
     })
     .await;
     assert!(app.metrics_api_fresh());
+}
+
+#[tokio::test]
+async fn metrics_handlers_reject_stale_sequence_and_ignore_event_delivery_time() {
+    let (mut app, _dir) = test_app().await;
+    let epoch = app.proxy_runtime.epoch;
+    let sampled_at = Instant::now() - Duration::from_secs(20);
+    let mut first = ConnectionsSnapshot::default();
+    first.upload_total = 100;
+    app.handle_event(AppEvent::Connections {
+        epoch,
+        sampled_at,
+        seq: 5,
+        snapshot: first,
+    })
+    .await;
+    assert_eq!(app.metrics_state.metrics.upload_total, 100);
+    assert_eq!(app.health.last_connections_at, Some(sampled_at));
+
+    for (event_epoch, seq) in [(epoch, 5), (epoch, 4), (epoch.wrapping_add(1), 6)] {
+        let mut snapshot = ConnectionsSnapshot::default();
+        snapshot.upload_total = 200;
+        app.handle_event(AppEvent::Connections {
+            epoch: event_epoch,
+            sampled_at: Instant::now(),
+            seq,
+            snapshot,
+        })
+        .await;
+    }
+    assert_eq!(app.metrics_state.metrics.upload_total, 100);
+    assert_eq!(app.metrics_state.last_connections_seq, 5);
+
+    let proxies_at = Instant::now() - Duration::from_secs(20);
+    app.handle_event(AppEvent::Proxies {
+        epoch,
+        sampled_at: proxies_at,
+        seq: 5,
+        snapshot: ProxiesSnapshot::default(),
+    })
+    .await;
+    assert_eq!(app.health.last_proxies_at, Some(proxies_at));
+    assert!(
+        !app.metrics_api_fresh(),
+        "freshness must use the pre-request sample timestamp"
+    );
 }
 
 #[tokio::test]
@@ -114,14 +179,21 @@ async fn invalidating_health_tasks_aborts_the_recovery_task() {
         tokio::time::sleep(Duration::from_secs(10)).await;
         finished_task.store(true, Ordering::Relaxed);
     }));
-    app.health.recovery_in_flight = true;
+    app.health.recovery_attempt = Some(RecoveryAttempt {
+        id: 1,
+        epoch: app.proxy_runtime.epoch,
+        generation: app.health.generation,
+        trigger: "n0".to_string(),
+        started_at: Instant::now(),
+        phase: RecoveryPhase::Probing,
+    });
 
     app.invalidate_health_tasks();
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     assert!(!finished.load(Ordering::Relaxed));
     assert!(app.health.recovery_task.is_none());
-    assert!(!app.health.recovery_in_flight);
+    assert!(app.health.recovery_attempt.is_none());
 }
 
 #[tokio::test]
@@ -199,7 +271,7 @@ async fn watchdog_port_probe_tracks_failures_after_grace_and_ignores_stale_epoch
     app.proxy_runtime.epoch = 2;
     app.proxy_runtime.watchdog.arm_grace(Instant::now());
 
-    app.on_watchdog_port_probe(2, false);
+    app.on_watchdog_port_probe(2, Ok(false));
     assert!(app
         .proxy_runtime
         .watchdog
@@ -207,19 +279,28 @@ async fn watchdog_port_probe_tracks_failures_after_grace_and_ignores_stale_epoch
         .is_none());
 
     app.proxy_runtime.watchdog.skip_grace_for_test();
-    app.on_watchdog_port_probe(2, false);
+    app.on_watchdog_port_probe(2, Err("probe panicked".to_string()));
+    assert!(app
+        .proxy_runtime
+        .watchdog
+        .port_down_since_for_test()
+        .is_none());
+    assert!(app.logger.recent(20).iter().any(|line| line
+        .message
+        .contains("watchdog port probe failed: probe panicked")));
+    app.on_watchdog_port_probe(2, Ok(false));
     assert!(app
         .proxy_runtime
         .watchdog
         .port_down_since_for_test()
         .is_some());
-    app.on_watchdog_port_probe(1, true);
+    app.on_watchdog_port_probe(1, Ok(true));
     assert!(app
         .proxy_runtime
         .watchdog
         .port_down_since_for_test()
         .is_some());
-    app.on_watchdog_port_probe(2, true);
+    app.on_watchdog_port_probe(2, Ok(true));
     assert!(app
         .proxy_runtime
         .watchdog
@@ -290,7 +371,7 @@ async fn network_change_reset_clears_transient_backoff_but_keeps_switch_budget_p
 }
 
 #[tokio::test]
-async fn delay_sweep_panic_clears_the_testing_set() {
+async fn background_panic_scaffold_tracks_errors_without_mutating_task_state() {
     let (mut app, _dir) = test_app().await;
     app.metrics_state.delay_sweep_running = true;
     app.metrics_state.delay_testing.insert("n-1".to_string());
@@ -299,12 +380,25 @@ async fn delay_sweep_panic_clears_the_testing_set() {
         message: "boom".to_string(),
     })
     .await;
+    assert!(app.metrics_state.delay_sweep_running);
+    assert!(app.metrics_state.delay_testing.contains("n-1"));
+    assert_eq!(
+        app.ui_state.last_error.as_deref(),
+        Some("background task failed: boom")
+    );
+    app.handle_event(AppEvent::ErrorNotice("worker panicked".to_string()))
+        .await;
+    assert!(app.metrics_state.delay_sweep_running);
+    app.handle_event(AppEvent::NodeDelaySweepDone {
+        epoch: app.proxy_runtime.epoch,
+    })
+    .await;
     assert!(!app.metrics_state.delay_sweep_running);
     assert!(app.metrics_state.delay_testing.is_empty());
 }
 
 #[tokio::test]
-async fn metrics_task_restarts_after_it_stops_and_is_throttled() {
+async fn metrics_tasks_restart_after_either_stream_stops_and_are_throttled() {
     let (mut app, _dir) = test_app().await;
     app.proxy_runtime.status = ProxyStatus::Running;
     app.proxy_runtime.epoch = 1;
@@ -312,11 +406,14 @@ async fn metrics_task_restarts_after_it_stops_and_is_throttled() {
 
     app.maybe_restart_metrics_task();
     assert!(app.metrics_state.last_metrics_restart.is_some());
-    assert!(app.proxy_runtime.metrics_task.is_some());
+    assert!(app.proxy_runtime.metrics_connections_task.is_some());
+    assert!(app.proxy_runtime.metrics_proxies_task.is_some());
 
-    app.proxy_runtime.metrics_task = None;
+    if let Some(task) = app.proxy_runtime.metrics_connections_task.take() {
+        task.abort();
+    }
     app.maybe_restart_metrics_task();
-    assert!(app.proxy_runtime.metrics_task.is_none());
+    assert!(app.proxy_runtime.metrics_connections_task.is_none());
     let restarts = app
         .logger
         .recent(20)
@@ -327,4 +424,11 @@ async fn metrics_task_restarts_after_it_stops_and_is_throttled() {
         })
         .count();
     assert_eq!(restarts, 1);
+
+    app.metrics_state.last_metrics_restart =
+        Some(Instant::now() - METRICS_RESTART_MIN_INTERVAL - Duration::from_secs(1));
+    app.maybe_restart_metrics_task();
+    assert!(app.proxy_runtime.metrics_connections_task.is_some());
+    assert!(app.proxy_runtime.metrics_proxies_task.is_some());
+    app.abort_metrics_tasks();
 }

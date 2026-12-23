@@ -21,10 +21,7 @@ impl App {
     }
 
     pub(super) fn request_metrics_refresh(&self) {
-        self.metrics_state
-            .proxies_refresh
-            .store(true, Ordering::Relaxed);
-        self.metrics_state.metrics_wake.notify_one();
+        self.metrics_state.proxies_wake.notify_one();
     }
 
     pub(super) fn send_view_to_viewer(&mut self, force: bool) {

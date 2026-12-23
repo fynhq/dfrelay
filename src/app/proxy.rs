@@ -119,10 +119,6 @@ impl WatchdogState {
         self.next_trip_at = None;
     }
 
-    pub(super) fn clear_probe_in_flight(&mut self) {
-        self.port_probe_in_flight = false;
-    }
-
     fn in_grace(&self, now: Instant) -> bool {
         self.grace_until.is_some_and(|until| now < until)
     }
@@ -161,7 +157,8 @@ pub(crate) struct ProxyRuntime {
     pub(crate) status: ProxyStatus,
     pub(crate) proxy: Option<RunningProxy>,
     pub(crate) started_at: Option<Instant>,
-    pub(crate) metrics_task: Option<JoinHandle<()>>,
+    pub(crate) metrics_connections_task: Option<JoinHandle<()>>,
+    pub(crate) metrics_proxies_task: Option<JoinHandle<()>>,
     pub(crate) start_task: Option<JoinHandle<()>>,
     pub(crate) stop_task: Option<JoinHandle<()>>,
     pub(crate) restart_phase: RestartPhase,
@@ -184,7 +181,8 @@ impl Default for ProxyRuntime {
             status: ProxyStatus::Stopped,
             proxy: None,
             started_at: None,
-            metrics_task: None,
+            metrics_connections_task: None,
+            metrics_proxies_task: None,
             start_task: None,
             stop_task: None,
             restart_phase: RestartPhase::Idle,
@@ -204,6 +202,15 @@ impl Default for ProxyRuntime {
 }
 
 impl App {
+    pub(super) fn abort_metrics_tasks(&mut self) {
+        if let Some(task) = self.proxy_runtime.metrics_connections_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.proxy_runtime.metrics_proxies_task.take() {
+            task.abort();
+        }
+    }
+
     pub(super) fn proxy_stable_for_reset(&self) -> bool {
         let watchdog = &self.proxy_runtime.watchdog;
         self.metrics_api_fresh()
@@ -248,13 +255,16 @@ impl App {
             self.proxy_runtime.watchdog.last_port_probe = Some(now);
             let tx = self.events_tx.clone();
             self.spawn_guarded(BackgroundTask::WatchdogProbe, async move {
-                let ok = tokio::time::timeout(
-                    WATCHDOG_PORT_PROBE_TIMEOUT,
-                    tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)),
-                )
-                .await
-                .is_ok_and(|result| result.is_ok());
-                let _ = tx.send(AppEvent::WatchdogPortProbe { epoch, ok }).await;
+                let result = catch_panic(async {
+                    tokio::time::timeout(
+                        WATCHDOG_PORT_PROBE_TIMEOUT,
+                        tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)),
+                    )
+                    .await
+                    .is_ok_and(|result| result.is_ok())
+                })
+                .await;
+                let _ = tx.send(AppEvent::WatchdogPortProbe { epoch, result }).await;
             });
         }
 
@@ -278,16 +288,26 @@ impl App {
         }
     }
 
-    pub(super) fn on_watchdog_port_probe(&mut self, epoch: u64, ok: bool) {
+    pub(super) fn on_watchdog_port_probe(&mut self, epoch: u64, result: Result<bool, String>) {
         if epoch != self.proxy_runtime.epoch {
             return;
         }
         let now = Instant::now();
-        let watchdog = &mut self.proxy_runtime.watchdog;
-        watchdog.port_probe_in_flight = false;
-        if watchdog.in_grace(now) {
+        self.proxy_runtime.watchdog.port_probe_in_flight = false;
+        if self.proxy_runtime.watchdog.in_grace(now) {
             return;
         }
+        let ok = match result {
+            Ok(ok) => ok,
+            Err(message) => {
+                self.logger.app(
+                    LogLevel::Error,
+                    format!("watchdog port probe failed: {message}"),
+                );
+                return;
+            }
+        };
+        let watchdog = &mut self.proxy_runtime.watchdog;
         if ok {
             watchdog.port_down_since = None;
         } else {

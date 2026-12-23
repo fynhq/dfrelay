@@ -20,11 +20,11 @@ impl App {
             AppEvent::PreflightDone { id, plan, result } => {
                 self.finish_restart_after_preflight(id, *plan, result);
             }
-            AppEvent::Subscriptions { seq, runtimes } => {
-                self.handle_subscriptions_refreshed(seq, runtimes);
+            AppEvent::Subscriptions { seq, result } => {
+                self.handle_subscriptions_refreshed(seq, result);
             }
-            AppEvent::SubscriptionUpdated { seq, runtime } => {
-                self.handle_subscription_updated(seq, runtime);
+            AppEvent::SubscriptionUpdated { seq, id, result } => {
+                self.handle_subscription_updated(seq, id, result);
             }
             AppEvent::DownloadDone(result) => {
                 self.handle_download_done(result);
@@ -39,17 +39,27 @@ impl App {
             } => {
                 self.handle_proxy_started(epoch, plan, result);
             }
-            AppEvent::ProxyStopped { epoch } => {
-                self.handle_proxy_stopped(epoch);
+            AppEvent::ProxyStopDone { epoch, outcome } => {
+                self.handle_proxy_stopped(epoch, outcome);
             }
-            AppEvent::Connections { epoch, snapshot } => {
-                self.handle_connections(epoch, snapshot);
+            AppEvent::Connections {
+                epoch,
+                sampled_at,
+                seq,
+                snapshot,
+            } => {
+                self.handle_connections(epoch, sampled_at, seq, snapshot);
             }
-            AppEvent::Proxies { epoch, snapshot } => {
-                self.handle_proxies(epoch, snapshot);
+            AppEvent::Proxies {
+                epoch,
+                sampled_at,
+                seq,
+                snapshot,
+            } => {
+                self.handle_proxies(epoch, sampled_at, seq, snapshot);
             }
-            AppEvent::WatchdogPortProbe { epoch, ok } => {
-                self.on_watchdog_port_probe(epoch, ok);
+            AppEvent::WatchdogPortProbe { epoch, result } => {
+                self.on_watchdog_port_probe(epoch, result);
             }
             AppEvent::HealthProbe {
                 generation,
@@ -59,21 +69,32 @@ impl App {
                 self.handle_health_probe(generation, tag, outcome);
             }
             AppEvent::RecoveryProbe {
+                attempt,
                 epoch,
                 generation,
                 trigger,
-                healthy,
-                had_node_failure,
+                result,
             } => {
-                self.handle_recovery_probe(epoch, generation, trigger, healthy, had_node_failure);
+                self.handle_recovery_probe(attempt, epoch, generation, trigger, result);
             }
-            AppEvent::RecoveryApplied {
+            AppEvent::RecoveryPutDone {
+                attempt,
                 epoch,
+                generation,
+                selection_generation,
                 target,
                 trigger,
-                generation,
+                result,
             } => {
-                self.handle_recovery_applied(epoch, target, trigger, generation);
+                self.handle_recovery_put_done(
+                    attempt,
+                    epoch,
+                    generation,
+                    selection_generation,
+                    target,
+                    trigger,
+                    result,
+                );
             }
             AppEvent::ProxyIps { epoch, ips, errors } => {
                 if epoch != self.proxy_runtime.epoch {
@@ -223,7 +244,7 @@ impl App {
                         self.metrics_state
                             .viewer_active
                             .store(true, Ordering::Relaxed);
-                        self.metrics_state.metrics_wake.notify_one();
+                        self.metrics_state.connections_wake.notify_one();
                         if self.ui_state.page == Page::Logs && self.ui_state.log_follow {
                             self.ui_state.selected = self.log_count().saturating_sub(1);
                         }

@@ -17,9 +17,11 @@ async fn subscription_refresh_clears_pending_auto_restart() {
         .subscription_refresh_seq
         .insert(config.id.clone(), 7);
     app.subscription_state.pending_restart_subscription = Some(config.id.clone());
+    let id = config.id.clone();
     app.handle_event(AppEvent::SubscriptionUpdated {
         seq: 7,
-        runtime: empty_runtime(config),
+        id,
+        result: Ok(empty_runtime(config)),
     })
     .await;
     assert!(app
@@ -275,7 +277,7 @@ async fn fallback_restart_success_keeps_the_apply_cooldown() {
 async fn subscription_refresh_clears_the_apply_cooldown() {
     let (mut app, _dir) = test_app().await;
     app.subscription_state.apply_retry_at = Some(Instant::now() + Duration::from_secs(3600));
-    app.handle_subscriptions_refreshed(1, Vec::new());
+    app.handle_subscriptions_refreshed(1, Ok(Vec::new()));
     assert!(app.subscription_state.apply_retry_at.is_none());
 
     app.subscription_state.apply_retry_at = Some(Instant::now() + Duration::from_secs(3600));
@@ -413,7 +415,7 @@ async fn partial_subscription_refresh_does_not_report_full_success() {
 
     app.handle_event(AppEvent::Subscriptions {
         seq,
-        runtimes: vec![empty_runtime(healthy), failed_runtime],
+        result: Ok(vec![empty_runtime(healthy), failed_runtime]),
     })
     .await;
 
@@ -448,7 +450,7 @@ async fn all_failed_subscription_refresh_reports_failure() {
 
     app.handle_event(AppEvent::Subscriptions {
         seq,
-        runtimes: vec![runtime],
+        result: Ok(vec![runtime]),
     })
     .await;
 
@@ -479,7 +481,7 @@ async fn failed_subscription_refresh_schedules_retry() {
 
     app.handle_event(AppEvent::Subscriptions {
         seq,
-        runtimes: vec![runtime],
+        result: Ok(vec![runtime]),
     })
     .await;
 
@@ -501,7 +503,7 @@ async fn failed_subscription_refresh_schedules_retry() {
     runtime.nodes = vec![node("fresh")];
     app.handle_event(AppEvent::Subscriptions {
         seq,
-        runtimes: vec![runtime],
+        result: Ok(vec![runtime]),
     })
     .await;
     assert!(app

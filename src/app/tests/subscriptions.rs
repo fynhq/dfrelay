@@ -19,16 +19,19 @@ async fn stale_subscription_refresh_results_are_ignored() {
     stale.nodes = vec![node("stale")];
     app.handle_event(AppEvent::SubscriptionUpdated {
         seq: 1,
-        runtime: stale,
+        id: config.id.clone(),
+        result: Ok(stale),
     })
     .await;
     assert!(app.subscription_state.subscriptions.is_empty());
 
     let mut fresh = empty_runtime(config);
     fresh.nodes = vec![node("fresh")];
+    let id = app.config.subscriptions[0].id.clone();
     app.handle_event(AppEvent::SubscriptionUpdated {
         seq: app.subscription_state.subscription_seq,
-        runtime: fresh,
+        id,
+        result: Ok(fresh),
     })
     .await;
     assert_eq!(app.subscription_state.subscriptions.len(), 1);
@@ -65,9 +68,11 @@ async fn subscription_errors_are_not_cleared_by_another_success() {
     app.subscription_state
         .subscription_refresh_seq
         .insert(config_b.id.clone(), seq);
+    let id = config_b.id.clone();
     app.handle_event(AppEvent::SubscriptionUpdated {
         seq,
-        runtime: empty_runtime(config_b),
+        id,
+        result: Ok(empty_runtime(config_b)),
     })
     .await;
     assert!(app
@@ -432,7 +437,7 @@ async fn recovery_refresh_pending_survives_a_suspicious_subscription_result() {
 
     app.handle_event(AppEvent::Subscriptions {
         seq,
-        runtimes: vec![candidate],
+        result: Ok(vec![candidate]),
     })
     .await;
 

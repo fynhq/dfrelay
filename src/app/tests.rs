@@ -1,5 +1,7 @@
 #![allow(clippy::field_reassign_with_default)]
-use super::health::{http_probe_outcome, probe_failure_outcome, probe_proxy_outcome};
+use super::health::{
+    http_probe_outcome, probe_failure_outcome, probe_proxy_outcome, RecoveryAttempt, RecoveryPhase,
+};
 use super::selection_state::PendingSelection;
 use super::subscriptions::{
     subscription_apply_reason, PendingRefreshApply, SubscriptionApplyReason, SubscriptionDiff,

@@ -190,9 +190,7 @@ impl App {
         }
         self.broadcast(ServerMsg::Shutdown);
         self.clients.clear();
-        if let Some(task) = self.proxy_runtime.metrics_task.take() {
-            task.abort();
-        }
+        self.abort_metrics_tasks();
         if let Some(mut task) = self.proxy_runtime.start_task.take() {
             if tokio::time::timeout(Duration::from_secs(3), &mut task)
                 .await
@@ -219,16 +217,23 @@ impl App {
                 }
             }
         }
-        if let Some(proxy) = self.proxy_runtime.proxy.take().or(completed_start) {
+        if let Some(mut proxy) = self.proxy_runtime.proxy.take().or(completed_start) {
             let logger = self.logger.clone();
-            if tokio::time::timeout(Duration::from_secs(6), supervisor::stop(proxy, &logger))
-                .await
-                .is_err()
+            match tokio::time::timeout(
+                Duration::from_secs(6),
+                supervisor::stop(&mut proxy, &logger),
+            )
+            .await
             {
-                self.logger.app(
+                Ok(supervisor::StopOutcome::Confirmed) => {}
+                Ok(supervisor::StopOutcome::Unconfirmed) => self.logger.app(
+                    LogLevel::Warn,
+                    "sing-box stop unconfirmed during daemon shutdown",
+                ),
+                Err(_) => self.logger.app(
                     LogLevel::Error,
                     "sing-box stop timed out during daemon shutdown",
-                );
+                ),
             }
         }
         if let Some(mut task) = self.proxy_runtime.stop_task.take() {

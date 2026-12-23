@@ -20,28 +20,92 @@ async fn unexpected_exit_invalidates_old_proxy_generations() {
 }
 
 #[tokio::test]
-async fn background_panic_clears_related_in_flight_state() {
+async fn subscription_refresh_failure_result_clears_flags_and_schedules_retry() {
     let (mut app, _dir) = test_app().await;
+    let config = SubscriptionConfig {
+        id: "sub".to_string(),
+        name: "sub".to_string(),
+        url: "https://example.com/sub".to_string(),
+        enabled: true,
+    };
+    app.config.subscriptions = vec![config.clone()];
     app.subscription_state.refreshing_subscriptions = true;
     app.health.recovery_refresh_pending = true;
-    app.handle_event(AppEvent::BackgroundPanic {
-        task: BackgroundTask::SubscriptionRefresh,
-        message: "boom".into(),
+    let seq = app.next_subscription_seq();
+    app.subscription_state
+        .subscription_refresh_seq
+        .insert(config.id.clone(), seq);
+    let previous = Instant::now() - Duration::from_secs(25 * 3600);
+    app.subscription_state.last_subscription_refresh = Some(previous);
+
+    app.handle_event(AppEvent::Subscriptions {
+        seq,
+        result: Err("refresh panicked".to_string()),
     })
     .await;
+
     assert!(!app.subscription_state.refreshing_subscriptions);
     assert!(!app.health.recovery_refresh_pending);
+    assert!(app.subscription_state.subscription_refresh_seq.is_empty());
+    assert_eq!(
+        app.subscription_state.last_subscription_refresh,
+        Some(previous)
+    );
+    assert!(app
+        .subscription_state
+        .subscription_refresh_retry_at
+        .is_some());
+    assert_eq!(
+        app.ui_state.last_error.as_deref(),
+        Some("subscription refresh failed: refresh panicked")
+    );
+    assert_eq!(
+        app.ui_state.message.as_deref(),
+        Some(app.text().msg_subscriptions_failed)
+    );
+}
 
-    app.subscription_state.pending_restart_subscription = Some("sub".into());
-    app.handle_event(AppEvent::BackgroundPanic {
-        task: BackgroundTask::Other,
-        message: "boom".into(),
+#[tokio::test]
+async fn subscription_update_failure_result_keeps_last_success_and_clears_pending_restart() {
+    let (mut app, _dir) = test_app().await;
+    let config = SubscriptionConfig {
+        id: "sub".to_string(),
+        name: "airport".to_string(),
+        url: "https://example.com/sub".to_string(),
+        enabled: true,
+    };
+    app.config.subscriptions = vec![config.clone()];
+    let mut previous = empty_runtime(config.clone());
+    previous.nodes = vec![node("old")];
+    app.subscription_state.subscriptions = vec![previous];
+    app.subscription_state.pending_restart_subscription = Some(config.id.clone());
+    let seq = app.next_subscription_seq();
+    app.subscription_state
+        .subscription_refresh_seq
+        .insert(config.id.clone(), seq);
+
+    app.handle_event(AppEvent::SubscriptionUpdated {
+        seq,
+        id: config.id.clone(),
+        result: Err("parse panicked".to_string()),
     })
     .await;
+
     assert!(app
         .subscription_state
         .pending_restart_subscription
         .is_none());
+    assert!(app
+        .subscription_state
+        .subscription_refresh_retry_at
+        .is_some());
+    assert_eq!(app.metrics_state.nodes.len(), 0);
+    assert_eq!(app.subscription_state.subscriptions.len(), 1);
+    assert_eq!(app.subscription_state.subscriptions[0].nodes[0].name, "old");
+    assert_eq!(
+        app.ui_state.last_error.as_deref(),
+        Some("subscription airport refresh failed: parse panicked")
+    );
 }
 
 #[tokio::test]
@@ -207,7 +271,7 @@ async fn app_starts_and_stops_a_fake_sing_box() {
                 .expect("app event channel closed");
             if matches!(
                 &event,
-                AppEvent::ProxyStarted { .. } | AppEvent::ProxyStopped { .. }
+                AppEvent::ProxyStarted { .. } | AppEvent::ProxyStopDone { .. }
             ) {
                 return event;
             }
@@ -318,11 +382,29 @@ async fn stale_proxy_events_keep_current_task_handles() {
         result: Err("stale".to_string()),
     })
     .await;
-    app.handle_event(AppEvent::ProxyStopped { epoch: 4 }).await;
+    app.handle_event(AppEvent::ProxyStopDone {
+        epoch: 4,
+        outcome: ProxyStopOutcome::Unconfirmed(Box::new(test_running_proxy(77))),
+    })
+    .await;
+    app.handle_event(AppEvent::ProxyStopDone {
+        epoch: 4,
+        outcome: ProxyStopOutcome::Stopped,
+    })
+    .await;
     assert!(app.proxy_runtime.start_task.is_some());
     assert!(app.proxy_runtime.stop_task.is_some());
+    assert!(app.proxy_runtime.proxy.is_none());
+    assert!(app.ui_state.last_error.is_none());
+    assert!(app.logger.recent(20).iter().any(|line| line
+        .message
+        .contains("discarding unconfirmed stop result for stale epoch")));
 
-    app.handle_event(AppEvent::ProxyStopped { epoch: 5 }).await;
+    app.handle_event(AppEvent::ProxyStopDone {
+        epoch: 5,
+        outcome: ProxyStopOutcome::Stopped,
+    })
+    .await;
     assert!(app.proxy_runtime.stop_task.is_none());
     app.proxy_runtime.start_task = Some(tokio::spawn(async {}));
     app.handle_event(AppEvent::ProxyStarted {
@@ -379,6 +461,47 @@ async fn proxy_start_failure_with_failed_fallback_schedules_restart() {
     assert!(app.proxy_runtime.restart_at.is_some());
     assert!(matches!(app.ui_state.overlay, Some(Overlay::Setup { .. })));
     assert_eq!(app.ui_state.last_error.as_deref(), Some("boom"));
+}
+
+#[tokio::test]
+async fn unconfirmed_stop_retains_process_supervision_and_skips_restart() {
+    let (mut app, _dir) = test_app().await;
+    app.proxy_runtime.status = ProxyStatus::Running;
+    app.proxy_runtime.restart_phase = RestartPhase::Starting;
+    app.ui_state.confirm = ConfirmAction::Restart;
+    app.selection_state.pending_auto_start = true;
+    app.proxy_runtime.stop_task = Some(tokio::spawn(async {}));
+    let proxy = test_running_proxy(77);
+    let pid = proxy.pid;
+
+    app.handle_event(AppEvent::ProxyStopDone {
+        epoch: app.proxy_runtime.epoch,
+        outcome: ProxyStopOutcome::Unconfirmed(Box::new(proxy)),
+    })
+    .await;
+
+    assert_eq!(app.proxy_runtime.status, ProxyStatus::Failed);
+    assert_eq!(
+        app.proxy_runtime.proxy.as_ref().map(|proxy| proxy.pid),
+        Some(pid)
+    );
+    assert!(matches!(
+        app.proxy_runtime.restart_phase,
+        RestartPhase::Idle
+    ));
+    assert!(app.proxy_runtime.stop_task.is_none());
+    assert_eq!(app.ui_state.confirm, ConfirmAction::None);
+    assert!(!app.selection_state.pending_auto_start);
+    assert!(app.proxy_runtime.topology.is_empty());
+    assert_eq!(
+        app.ui_state.last_error.as_deref(),
+        Some("sing-box stop unconfirmed")
+    );
+    assert!(app
+        .logger
+        .recent(20)
+        .iter()
+        .any(|line| line.message.contains("sing-box stop unconfirmed")));
 }
 
 #[tokio::test]

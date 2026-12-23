@@ -84,14 +84,17 @@ impl App {
         let preflight_plan = plan.clone();
         let tx = self.events_tx.clone();
         self.spawn_guarded(BackgroundTask::Preflight, async move {
-            let result = supervisor::preflight(
+            let result = match catch_panic(supervisor::preflight(
                 &paths,
                 &preflight_plan.config,
                 &preflight_plan.nodes,
                 preflight_plan.preferred.as_deref(),
-            )
+            ))
             .await
-            .map_err(|err| err.to_string());
+            {
+                Ok(result) => result.map_err(|err| err.to_string()),
+                Err(message) => Err(message),
+            };
             let _ = tx
                 .send(AppEvent::PreflightDone {
                     id,

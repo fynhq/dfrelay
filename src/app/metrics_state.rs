@@ -20,8 +20,11 @@ pub(crate) struct MetricsState {
     pub(crate) last_metrics_restart: Option<Instant>,
     pub(crate) idle_since: Option<Instant>,
     pub(crate) viewer_active: Arc<AtomicBool>,
-    pub(crate) metrics_wake: Arc<Notify>,
-    pub(crate) proxies_refresh: Arc<AtomicBool>,
+    pub(crate) connections_wake: Arc<Notify>,
+    pub(crate) proxies_wake: Arc<Notify>,
+    pub(crate) sample_seq: Arc<AtomicU64>,
+    pub(crate) last_connections_seq: u64,
+    pub(crate) last_proxies_seq: u64,
 }
 
 impl Default for MetricsState {
@@ -46,8 +49,11 @@ impl Default for MetricsState {
             last_metrics_restart: None,
             idle_since: None,
             viewer_active: Arc::new(AtomicBool::new(false)),
-            metrics_wake: Arc::new(Notify::new()),
-            proxies_refresh: Arc::new(AtomicBool::new(false)),
+            connections_wake: Arc::new(Notify::new()),
+            proxies_wake: Arc::new(Notify::new()),
+            sample_seq: Arc::new(AtomicU64::new(0)),
+            last_connections_seq: 0,
+            last_proxies_seq: 0,
         }
     }
 }

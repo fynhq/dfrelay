@@ -321,8 +321,9 @@ impl App {
                 LogLevel::Info,
                 format!("refreshing {} subscriptions", configs.len()),
             );
-            let runtimes = subscription::refresh_all(&configs, &options, &previous).await;
-            let _ = tx.send(AppEvent::Subscriptions { seq, runtimes }).await;
+            let result =
+                catch_panic(subscription::refresh_all(&configs, &options, &previous)).await;
+            let _ = tx.send(AppEvent::Subscriptions { seq, result }).await;
         });
     }
 
@@ -492,7 +493,7 @@ impl App {
         if self.proxy_runtime.restart_phase.in_progress()
             || self.binary_state.setup.downloading
             || self.binary_state.setup.rollback_in_flight
-            || self.binary_state.install_in_flight
+            || self.binary_state.setup.installing
         {
             return;
         }
@@ -509,7 +510,7 @@ impl App {
             return;
         }
         if self.subscription_state.refreshing_subscriptions
-            || self.health.recovery_in_flight
+            || self.health.recovery_attempt.is_some()
             || self
                 .subscription_state
                 .pending_restart_subscription
@@ -754,9 +755,10 @@ impl App {
             .find(|runtime| runtime.config.id == config.id)
             .cloned();
         let seq = self.next_subscription_seq();
+        let id = config.id.clone();
         self.subscription_state
             .subscription_refresh_seq
-            .insert(config.id.clone(), seq);
+            .insert(id.clone(), seq);
         let options = self.subscription_fetch_options();
         let tx = self.events_tx.clone();
         let logger = self.logger.clone();
@@ -765,9 +767,14 @@ impl App {
                 LogLevel::Info,
                 format!("refreshing subscription {}", config.name),
             );
-            let runtime = subscription::refresh_one(config, &options, previous.as_ref()).await;
+            let result = catch_panic(subscription::refresh_one(
+                config,
+                &options,
+                previous.as_ref(),
+            ))
+            .await;
             let _ = tx
-                .send(AppEvent::SubscriptionUpdated { seq, runtime })
+                .send(AppEvent::SubscriptionUpdated { seq, id, result })
                 .await;
         });
     }
@@ -775,11 +782,25 @@ impl App {
     pub(super) fn handle_subscriptions_refreshed(
         &mut self,
         seq: u64,
-        runtimes: Vec<SubscriptionRuntime>,
+        result: Result<Vec<SubscriptionRuntime>, String>,
     ) {
         self.subscription_state.refreshing_subscriptions = false;
         let recovery_refresh = self.health.recovery_refresh_pending;
         self.health.recovery_refresh_pending = false;
+        let runtimes = match result {
+            Ok(runtimes) => runtimes,
+            Err(message) => {
+                self.subscription_state
+                    .subscription_refresh_seq
+                    .retain(|_, current| *current != seq);
+                self.schedule_subscription_retry();
+                let detail = format!("subscription refresh failed: {message}");
+                self.logger.app(LogLevel::Error, detail.clone());
+                self.ui_state.last_error = Some(detail);
+                self.notify(self.text().msg_subscriptions_failed);
+                return;
+            }
+        };
         let mut accepted: HashMap<String, SubscriptionRuntime> = runtimes
             .into_iter()
             .filter(|runtime| {
@@ -902,8 +923,12 @@ impl App {
         }
     }
 
-    pub(super) fn handle_subscription_updated(&mut self, seq: u64, runtime: SubscriptionRuntime) {
-        let id = runtime.config.id.clone();
+    pub(super) fn handle_subscription_updated(
+        &mut self,
+        seq: u64,
+        id: String,
+        result: Result<SubscriptionRuntime, String>,
+    ) {
         let Some(config) = self
             .config
             .subscriptions
@@ -916,6 +941,25 @@ impl App {
         if self.subscription_state.subscription_refresh_seq.get(&id) != Some(&seq) {
             return;
         }
+        let runtime = match result {
+            Ok(runtime) => runtime,
+            Err(message) => {
+                if self
+                    .subscription_state
+                    .pending_restart_subscription
+                    .as_deref()
+                    == Some(id.as_str())
+                {
+                    self.subscription_state.pending_restart_subscription = None;
+                }
+                self.schedule_subscription_retry();
+                let detail = format!("subscription {} refresh failed: {message}", config.name);
+                self.logger.app(LogLevel::Error, detail.clone());
+                self.ui_state.last_error = Some(detail);
+                self.notify(self.text().msg_subscriptions_failed);
+                return;
+            }
+        };
         let mut runtime = runtime;
         runtime.config = config;
         let name = runtime.config.name.clone();

@@ -62,11 +62,16 @@ impl ChildSignal {
             return Ok(());
         }
         #[cfg(unix)]
-        if self
-            .start_time
-            .is_some_and(|start| process_start_time(self.pid) != Some(start))
         {
-            return Ok(());
+            let Some(start) = self.start_time else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "cannot verify sing-box process identity before signalling",
+                ));
+            };
+            if process_start_time(self.pid) != Some(start) {
+                return Ok(());
+            }
         }
         // SAFETY: kill has no memory-safety preconditions. The fallback path
         // verifies the process start time first to close the pid-reuse window.

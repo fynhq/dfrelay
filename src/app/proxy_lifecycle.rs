@@ -113,9 +113,18 @@ impl App {
         let tx = self.events_tx.clone();
         let start_plan = plan.clone();
         let task = self.spawn_guarded_handle(BackgroundTask::ProxyStart, async move {
-            let result = supervisor::start(&paths, &config, &nodes, &logger, preferred.as_deref())
-                .await
-                .map_err(|err| err.to_string());
+            let result = match catch_panic(supervisor::start(
+                &paths,
+                &config,
+                &nodes,
+                &logger,
+                preferred.as_deref(),
+            ))
+            .await
+            {
+                Ok(result) => result.map_err(|err| err.to_string()),
+                Err(message) => Err(message),
+            };
             let _ = tx
                 .send(AppEvent::ProxyStarted {
                     epoch,
@@ -213,10 +222,26 @@ impl App {
         self.stop_proxy_inner(Some(plan));
     }
 
+    pub(super) fn clear_proxy_terminal_state(&mut self) {
+        self.abort_metrics_tasks();
+        self.proxy_runtime.active_plan_verified = false;
+        self.proxy_runtime.last_canary_at = None;
+        self.selection_state.pending_auto_start = false;
+        self.proxy_runtime.topology.clear();
+        self.proxy_runtime.started_at = None;
+        self.proxy_runtime.stable_reset_at = None;
+        self.proxy_runtime.restart_fallback_plan = None;
+        self.proxy_runtime.watchdog.reset_timers();
+        self.reset_metrics();
+    }
+
+    pub(super) fn clear_proxy_runtime_terminal(&mut self) {
+        self.proxy_runtime.proxy = None;
+        self.clear_proxy_terminal_state();
+    }
+
     pub(super) fn stop_proxy_inner(&mut self, restart_plan: Option<StartPlan>) {
-        if let Some(task) = self.proxy_runtime.metrics_task.take() {
-            task.abort();
-        }
+        self.abort_metrics_tasks();
         self.proxy_runtime.restart_at = None;
         self.proxy_runtime.restart_attempts = 0;
         self.proxy_runtime.stable_reset_at = None;
@@ -229,13 +254,28 @@ impl App {
             },
             None => RestartPhase::Idle,
         };
-        if let Some(proxy) = self.proxy_runtime.proxy.take() {
+        if let Some(mut proxy) = self.proxy_runtime.proxy.take() {
             self.proxy_runtime.status = ProxyStatus::Stopping;
             let logger = self.logger.clone();
             let tx = self.events_tx.clone();
             let task = self.spawn_guarded_handle(BackgroundTask::ProxyStop, async move {
-                supervisor::stop(proxy, &logger).await;
-                let _ = tx.send(AppEvent::ProxyStopped { epoch }).await;
+                let status = match catch_panic(supervisor::stop(&mut proxy, &logger)).await {
+                    Ok(status) => status,
+                    Err(message) => {
+                        logger.app(
+                            LogLevel::Error,
+                            format!("proxy stop task panicked: {message}"),
+                        );
+                        supervisor::StopOutcome::Unconfirmed
+                    }
+                };
+                let outcome = match status {
+                    supervisor::StopOutcome::Confirmed => ProxyStopOutcome::Stopped,
+                    supervisor::StopOutcome::Unconfirmed => {
+                        ProxyStopOutcome::Unconfirmed(Box::new(proxy))
+                    }
+                };
+                let _ = tx.send(AppEvent::ProxyStopDone { epoch, outcome }).await;
             });
             if let Some(previous) = self.proxy_runtime.stop_task.replace(task) {
                 previous.abort();
@@ -338,13 +378,9 @@ impl App {
                     );
                 }
                 self.proxy_runtime.status = ProxyStatus::Failed;
-                self.proxy_runtime.active_plan_verified = false;
-                self.proxy_runtime.last_canary_at = None;
                 self.proxy_runtime.restart_phase = RestartPhase::Idle;
-                self.selection_state.pending_auto_start = false;
-                self.proxy_runtime.topology.clear();
-                self.proxy_runtime.stable_reset_at = None;
                 self.ui_state.last_error = Some(err);
+                self.clear_proxy_runtime_terminal();
                 let detail = self.ui_state.last_error.clone().unwrap_or_default();
                 self.ack_pending_start(false, format!("proxy start failed: {detail}"));
                 self.schedule_restart();
@@ -352,24 +388,48 @@ impl App {
         }
     }
 
-    pub(super) fn handle_proxy_stopped(&mut self, epoch: u64) {
+    pub(super) fn handle_proxy_stopped(&mut self, epoch: u64, outcome: ProxyStopOutcome) {
         if epoch != self.proxy_runtime.epoch {
+            if let ProxyStopOutcome::Unconfirmed(proxy) = outcome {
+                self.logger.app(
+                    LogLevel::Warn,
+                    format!(
+                        "discarding unconfirmed stop result for stale epoch (pid {})",
+                        proxy.pid
+                    ),
+                );
+            }
             return;
         }
         self.proxy_runtime.stop_task = None;
+        match outcome {
+            ProxyStopOutcome::Unconfirmed(proxy) => {
+                self.clear_proxy_terminal_state();
+                self.proxy_runtime.proxy = Some(*proxy);
+                self.proxy_runtime.status = ProxyStatus::Failed;
+                self.proxy_runtime.restart_phase = RestartPhase::Idle;
+                if self.ui_state.confirm == ConfirmAction::Restart {
+                    self.ui_state.confirm = ConfirmAction::None;
+                }
+                self.ui_state.last_error = Some("sing-box stop unconfirmed".to_string());
+                self.logger.app(
+                    LogLevel::Error,
+                    "sing-box stop unconfirmed; retaining process supervision and skipping restart",
+                );
+                self.notify("sing-box stop unconfirmed");
+            }
+            ProxyStopOutcome::Stopped => self.finish_proxy_stopped(),
+        }
+    }
+
+    fn finish_proxy_stopped(&mut self) {
         self.proxy_runtime.status = ProxyStatus::Stopped;
-        self.proxy_runtime.active_plan_verified = false;
-        self.proxy_runtime.last_canary_at = None;
-        self.selection_state.pending_auto_start = false;
-        self.proxy_runtime.topology.clear();
-        self.proxy_runtime.started_at = None;
         self.proxy_runtime.restart_attempts = 0;
         self.proxy_runtime.restart_at = None;
-        self.proxy_runtime.stable_reset_at = None;
         if self.ui_state.confirm == ConfirmAction::Restart {
             self.ui_state.confirm = ConfirmAction::None;
         }
-        self.reset_metrics();
+        self.clear_proxy_runtime_terminal();
         let restart_plan = match std::mem::take(&mut self.proxy_runtime.restart_phase) {
             RestartPhase::Stopping { plan } => Some(*plan),
             _ => None,

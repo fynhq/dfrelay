@@ -43,8 +43,13 @@ async fn metrics_node_delays_feed_the_nodes_view() {
     let mut snapshot = ProxiesSnapshot::default();
     snapshot.node_delays.insert("n1".to_string(), 42);
     let epoch = app.proxy_runtime.epoch;
-    app.handle_event(AppEvent::Proxies { epoch, snapshot })
-        .await;
+    app.handle_event(AppEvent::Proxies {
+        epoch,
+        sampled_at: Instant::now(),
+        seq: 1,
+        snapshot,
+    })
+    .await;
     assert_eq!(app.metrics_state.node_delays.get("n1"), Some(&42));
     assert_eq!(app.view().node_delays.get("n1"), Some(&42));
 }

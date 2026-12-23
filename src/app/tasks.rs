@@ -27,59 +27,10 @@ impl App {
     }
 
     pub(super) fn on_background_panic(&mut self, task: BackgroundTask, message: String) {
-        match task {
-            BackgroundTask::SubscriptionRefresh => {
-                self.subscription_state.refreshing_subscriptions = false;
-                self.health.recovery_refresh_pending = false;
-                self.schedule_subscription_retry();
-            }
-            BackgroundTask::ProxyStart => {
-                self.proxy_runtime.start_task = None;
-                self.proxy_runtime.restart_phase = RestartPhase::Idle;
-                self.proxy_runtime.status = ProxyStatus::Failed;
-                self.selection_state.pending_auto_start = false;
-                self.ack_pending_start(false, "proxy start task failed");
-                self.schedule_restart();
-            }
-            BackgroundTask::ProxyStop => {
-                self.proxy_runtime.stop_task = None;
-                self.proxy_runtime.restart_phase = RestartPhase::Idle;
-                self.proxy_runtime.status = ProxyStatus::Stopped;
-            }
-            BackgroundTask::ProxyIps => self.metrics_state.proxy_ips_in_flight = false,
-            BackgroundTask::DelaySweep => {
-                self.metrics_state.delay_sweep_running = false;
-                self.metrics_state.delay_testing.clear();
-            }
-            BackgroundTask::HealthProbe => self.health.probe_in_flight = false,
-            BackgroundTask::Recovery => {
-                self.health.recovery_task = None;
-                self.health.recovery_in_flight = false;
-            }
-            BackgroundTask::BinaryDownload => self.binary_state.setup.downloading = false,
-            BackgroundTask::BinaryInstall => {
-                self.binary_state.install_in_flight = false;
-                self.binary_state.setup.installing = false;
-            }
-            BackgroundTask::BinaryRollback => self.binary_state.setup.rollback_in_flight = false,
-            BackgroundTask::BinaryUpdateCheck => self.binary_state.update_check_in_flight = false,
-            BackgroundTask::Preflight => {
-                self.proxy_runtime.restart_phase = RestartPhase::Idle;
-            }
-            BackgroundTask::Metrics => {
-                self.proxy_runtime.metrics_task = None;
-            }
-            BackgroundTask::WatchdogProbe => {
-                self.proxy_runtime.watchdog.clear_probe_in_flight();
-            }
-            BackgroundTask::DelayTest => {
-                self.metrics_state.delay_testing.clear();
-            }
-            BackgroundTask::Selection | BackgroundTask::Ipc => {}
-            BackgroundTask::Other => {
-                self.subscription_state.pending_restart_subscription = None;
-            }
-        }
+        self.logger.app(
+            LogLevel::Error,
+            format!("background task {task:?} panicked: {message}"),
+        );
         let text = format!("background task failed: {message}");
         self.ui_state.last_error = Some(text.clone());
         self.notify(text);
@@ -160,7 +111,7 @@ impl App {
     pub(super) fn setup_busy(&self) -> bool {
         self.binary_state.setup.downloading
             || self.binary_state.setup.rollback_in_flight
-            || self.binary_state.install_in_flight
+            || self.binary_state.setup.installing
     }
 
     pub(super) fn proxy_busy(&self) -> bool {

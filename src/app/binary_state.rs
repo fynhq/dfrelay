@@ -12,5 +12,4 @@ pub(crate) struct BinaryState {
     pub(crate) update_check_in_flight: bool,
     pub(crate) last_update_check: Option<Instant>,
     pub(crate) setup: SetupState,
-    pub(crate) install_in_flight: bool,
 }

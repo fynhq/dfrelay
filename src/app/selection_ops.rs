@@ -21,8 +21,17 @@ impl App {
         let tx = self.events_tx.clone();
         self.spawn_guarded(BackgroundTask::Selection, async move {
             let retries = if retry { 19 } else { 0 };
-            match select_with_generation(client, &target, &token, &lock, generation, retries).await
+            let result = match catch_panic(select_with_generation(
+                client, &target, &token, &lock, generation, retries,
+            ))
+            .await
             {
+                Ok(Some(Ok(()))) => Some(Ok(())),
+                Ok(Some(Err(err))) => Some(Err(err.to_string())),
+                Ok(None) => None,
+                Err(message) => Some(Err(message)),
+            };
+            match result {
                 Some(Ok(())) => {
                     match notice {
                         Some(SelectionNotice::Node) => {
@@ -41,8 +50,8 @@ impl App {
                     let _ = tx.send(AppEvent::Info(label)).await;
                     let _ = tx.send(AppEvent::SelectionApplied).await;
                 }
-                Some(Err(err)) => {
-                    let _ = tx.send(AppEvent::ErrorNotice(err.to_string())).await;
+                Some(Err(message)) => {
+                    let _ = tx.send(AppEvent::ErrorNotice(message)).await;
                 }
                 None => {}
             }
@@ -75,6 +84,7 @@ impl App {
         self.selection_state
             .selection_generation
             .fetch_add(1, Ordering::Relaxed);
+        self.invalidate_health_tasks();
         if !self.proxy_runtime.topology.is_empty()
             && !self.proxy_runtime.topology.contains(&node.tag)
         {
@@ -91,7 +101,6 @@ impl App {
         let tag = node.tag.clone();
         let name = node.name.clone();
         self.selection_state.pending_selection = None;
-        self.invalidate_health_tasks();
         self.request_metrics_refresh();
         self.notify(format!("{}: {name}", self.text().msg_node_selected));
         let label = format!("{}: {name}", self.text().msg_node_selected);
@@ -247,6 +256,7 @@ impl App {
         self.selection_state
             .selection_generation
             .fetch_add(1, Ordering::Relaxed);
+        self.invalidate_health_tasks();
         let Some(target) = self.auto_selection_target() else {
             self.ui_state.last_error = Some(self.text().no_matching_nodes.to_string());
             return;
@@ -277,7 +287,6 @@ impl App {
             return;
         }
         self.selection_state.pending_selection = None;
-        self.invalidate_health_tasks();
         self.request_metrics_refresh();
         let label = self.text().msg_auto_enabled.to_string();
         self.spawn_selection_put(target, label, false, Some(SelectionNotice::Auto));
