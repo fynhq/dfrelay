@@ -373,6 +373,8 @@ impl App {
         let logger = self.logger.clone();
         let generation = self.health.generation;
         let epoch = self.proxy_runtime.epoch;
+        let auto_mode =
+            self.metrics_state.metrics.selection.selected.as_deref() == Some(tags::AUTO);
         self.health.recovery_seq = self.health.recovery_seq.wrapping_add(1);
         let attempt = self.health.recovery_seq;
         self.health.recovery_attempt = Some(RecoveryAttempt {
@@ -458,9 +460,27 @@ impl App {
                         break;
                     }
                 }
+                // A failing runtime urltest member keeps its stale history and tolerates
+                // slower candidates; re-testing the trigger lets sing-box drop it and
+                // re-evaluate auto before the selector is pointed back at auto.
+                let trigger_recovered = if auto_mode {
+                    match tokio::time::timeout(
+                        RECOVERY_NODE_TIMEOUT,
+                        probe_node_outcome(&client, &trigger, &targets),
+                    )
+                    .await
+                    .unwrap_or(HealthOutcome::Unavailable)
+                    {
+                        HealthOutcome::Healthy(delay) => Some(delay),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 RecoveryProbeData {
                     healthy,
                     had_node_failure,
+                    trigger_recovered,
                 }
             })
             .await;
@@ -725,6 +745,22 @@ impl App {
             );
             return;
         }
+        if let Some(delay) = data.trigger_recovered {
+            self.health.recovery_attempt = None;
+            self.stats.recovery_aborted = self.stats.recovery_aborted.saturating_add(1);
+            self.health.quality.record_success(&trigger, delay);
+            self.metrics_state
+                .node_delays
+                .insert(trigger.clone(), delay);
+            self.reset_health_failures();
+            self.clear_health_error();
+            self.sort_nodes_if_visible();
+            self.logger.app(
+                LogLevel::Info,
+                format!("health failover: {trigger} recovered during recovery probes ({delay} ms)"),
+            );
+            return;
+        }
         let Some(target) = choose_recovery_target(
             self.metrics_state.metrics.selection.selected.as_deref(),
             &data.healthy,
@@ -860,6 +896,14 @@ impl App {
                         recovery_target_label(&target)
                     ),
                 );
+                self.spawn_recovery_confirm_probe(
+                    attempt,
+                    epoch,
+                    generation,
+                    selection_generation,
+                    target.clone(),
+                    trigger.clone(),
+                );
             }
             Err(message) => {
                 self.health.recovery_attempt = None;
@@ -874,6 +918,137 @@ impl App {
                 self.notify(format!("health failover failed: {message}"));
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_recovery_confirm_probe(
+        &mut self,
+        attempt: u64,
+        epoch: u64,
+        generation: u64,
+        selection_generation: u64,
+        target: RecoveryTarget,
+        trigger: String,
+    ) {
+        let Some(proxy) = self.proxy_runtime.proxy.as_ref() else {
+            return;
+        };
+        let port = proxy.port;
+        let auth = proxy.lan_auth.clone();
+        let targets = self.probe_targets();
+        let tx = self.events_tx.clone();
+        let task = self.spawn_guarded_handle(BackgroundTask::Recovery, async move {
+            for probe_index in 0..RECOVERY_CONFIRM_PROBE_ATTEMPTS {
+                let outcome =
+                    match catch_panic(probe_proxy_outcome(port, auth.clone(), &targets)).await {
+                        Ok(outcome) => outcome,
+                        Err(_) => HealthOutcome::Unavailable,
+                    };
+                let healthy = matches!(outcome, HealthOutcome::Healthy(_));
+                let _ = tx
+                    .send(AppEvent::RecoveryConfirmProbe {
+                        attempt,
+                        epoch,
+                        generation,
+                        selection_generation,
+                        target: target.clone(),
+                        trigger: trigger.clone(),
+                        outcome,
+                    })
+                    .await;
+                if healthy {
+                    break;
+                }
+                if probe_index + 1 < RECOVERY_CONFIRM_PROBE_ATTEMPTS {
+                    tokio::time::sleep(RECOVERY_CONFIRM_PROBE_GAP).await;
+                }
+            }
+        });
+        self.health.recovery_task = Some(task);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn handle_recovery_confirm_probe(
+        &mut self,
+        attempt: u64,
+        epoch: u64,
+        generation: u64,
+        selection_generation: u64,
+        target: RecoveryTarget,
+        trigger: String,
+        outcome: HealthOutcome,
+    ) {
+        let deadline = match self.health.recovery_attempt.as_ref() {
+            Some(current)
+                if current.id == attempt
+                    && current.epoch == epoch
+                    && current.generation == generation
+                    && current.trigger == trigger =>
+            {
+                match &current.phase {
+                    RecoveryPhase::AwaitingConfirm {
+                        target: current_target,
+                        selection_generation: current_generation,
+                        deadline,
+                        ..
+                    } if *current_target == target
+                        && *current_generation == selection_generation =>
+                    {
+                        *deadline
+                    }
+                    _ => return,
+                }
+            }
+            _ => return,
+        };
+        if Instant::now() > deadline {
+            return;
+        }
+        if epoch != self.proxy_runtime.epoch
+            || generation != self.health.generation
+            || selection_generation
+                != self
+                    .selection_state
+                    .selection_generation
+                    .load(Ordering::Relaxed)
+        {
+            return;
+        }
+        if self.proxy_runtime.status != ProxyStatus::Running || self.proxy_runtime.proxy.is_none() {
+            return;
+        }
+        let HealthOutcome::Healthy(delay) = outcome else {
+            return;
+        };
+        let same_auto_node = matches!(&target, RecoveryTarget::Auto)
+            && self.metrics_state.metrics.selection.selected.as_deref() == Some(tags::AUTO)
+            && self.metrics_state.metrics.selection.auto_now.as_deref() == Some(trigger.as_str());
+        self.health.recovery_task = None;
+        if same_auto_node {
+            self.health.recovery_attempt = None;
+            self.stats.recovery_aborted = self.stats.recovery_aborted.saturating_add(1);
+            self.health.quality.record_success(&trigger, delay);
+            self.metrics_state
+                .node_delays
+                .insert(trigger.clone(), delay);
+            self.reset_health_failures();
+            self.clear_health_error();
+            self.sort_nodes_if_visible();
+            self.logger.app(
+                LogLevel::Info,
+                format!(
+                    "health failover: {trigger} recovered while awaiting confirmation ({delay} ms)"
+                ),
+            );
+            return;
+        }
+        if let Some(tag) = self.health_target() {
+            self.health.quality.record_success(&tag, delay);
+            self.metrics_state.node_delays.insert(tag, delay);
+        }
+        self.health.recovery_attempt = None;
+        self.commit_recovery(target, trigger);
+        self.sort_nodes_if_visible();
     }
 
     pub(super) fn confirm_recovery_from_proxies(
@@ -938,8 +1113,7 @@ impl App {
         if !recovery_target_matches(&target, &trigger, selection, &self.proxy_runtime.topology) {
             return false;
         }
-        self.health.recovery_attempt = None;
-        self.health.recovery_task = None;
+        self.abort_recovery_attempt();
         self.commit_recovery(target, trigger);
         true
     }

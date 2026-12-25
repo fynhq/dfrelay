@@ -460,6 +460,7 @@ async fn recovery_put_waits_for_fresh_proxies_confirmation() {
         panic!("PUT success must only move the attempt to AwaitingConfirm");
     };
     let proposed_at = *proposed_at;
+    assert!(app.health.recovery_task.is_some());
     assert_eq!(app.selection_state.preferred_node.as_deref(), Some("n0"));
     assert_eq!(app.health.failures, 3);
     assert_eq!(app.stats.recovery_selected, 0);
@@ -733,4 +734,210 @@ async fn recovery_confirmation_rejects_stale_runtime_identity() {
     assert!(!app.confirm_recovery_from_proxies(proposed_at, &selection));
     assert_eq!(app.stats.recovery_selected, 0);
     assert!(app.health.recovery_attempt.is_some());
+}
+
+#[tokio::test]
+async fn auto_recovery_trigger_recheck_treats_healthy_trigger_as_recovered() {
+    let (mut app, _dir) = test_app().await;
+    app.proxy_runtime.status = ProxyStatus::Running;
+    app.proxy_runtime.proxy = Some(test_running_proxy(1));
+    app.metrics_state.nodes = vec![tagged_node("A", "n0"), tagged_node("B", "n1")];
+    set_runtime_topology(&mut app, &["n0", "n1"], &["n0", "n1"]);
+    app.metrics_state.metrics.selection.selected = Some("auto".to_string());
+    app.metrics_state.metrics.selection.auto_now = Some("n0".to_string());
+    app.health.failures = HEALTH_FAILURE_THRESHOLD;
+    app.health.failure_tag = Some("n0".to_string());
+    let mut attempt = recovery_attempt(&app, RecoveryPhase::Probing, "n0");
+    attempt.id = 21;
+    app.health.recovery_seq = attempt.id;
+    let generation = attempt.generation;
+    app.health.recovery_attempt = Some(attempt);
+
+    app.handle_event(AppEvent::RecoveryProbe {
+        attempt: 21,
+        epoch: app.proxy_runtime.epoch,
+        generation,
+        trigger: "n0".to_string(),
+        result: Ok(RecoveryProbeData {
+            healthy: vec![("n1".to_string(), 120)],
+            had_node_failure: true,
+            trigger_recovered: Some(45),
+        }),
+    })
+    .await;
+
+    assert!(app.health.recovery_attempt.is_none());
+    assert_eq!(app.health.failures, 0);
+    assert!(app.health.failure_tag.is_none());
+    assert_eq!(app.metrics_state.node_delays.get("n0"), Some(&45));
+    assert_eq!(app.stats.recovery_selected, 0);
+    assert_eq!(app.stats.recovery_aborted, 1);
+    assert!(app.health.auto_switch_times.is_empty());
+    assert!(app
+        .logger
+        .recent(20)
+        .iter()
+        .any(|line| line.message.contains("recovered during recovery probes")));
+}
+
+#[tokio::test]
+async fn recovery_confirm_probe_recovers_when_original_node_responds() {
+    let (mut app, _dir) = test_app().await;
+    app.proxy_runtime.status = ProxyStatus::Running;
+    app.proxy_runtime.proxy = Some(test_running_proxy(1));
+    app.metrics_state.nodes = vec![tagged_node("A", "n0"), tagged_node("B", "n1")];
+    set_runtime_topology(&mut app, &["n0", "n1"], &["n0", "n1"]);
+    app.metrics_state.metrics.selection.selected = Some("auto".to_string());
+    app.metrics_state.metrics.selection.auto_now = Some("n0".to_string());
+    app.health.failures = HEALTH_FAILURE_THRESHOLD;
+    app.health.failure_tag = Some("n0".to_string());
+    let selection_generation = app
+        .selection_state
+        .selection_generation
+        .load(Ordering::Relaxed);
+    let proposed_at = Instant::now();
+    let mut attempt = recovery_attempt(
+        &app,
+        RecoveryPhase::AwaitingConfirm {
+            target: RecoveryTarget::Auto,
+            selection_generation,
+            proposed_at,
+            deadline: proposed_at + RECOVERY_CONFIRM_TIMEOUT,
+        },
+        "n0",
+    );
+    attempt.id = 22;
+    let generation = attempt.generation;
+    app.health.recovery_attempt = Some(attempt);
+
+    app.handle_event(AppEvent::RecoveryConfirmProbe {
+        attempt: 22,
+        epoch: app.proxy_runtime.epoch,
+        generation,
+        selection_generation,
+        target: RecoveryTarget::Auto,
+        trigger: "n0".to_string(),
+        outcome: HealthOutcome::Healthy(88),
+    })
+    .await;
+
+    assert!(app.health.recovery_attempt.is_none());
+    assert_eq!(app.health.failures, 0);
+    assert!(app.health.failure_tag.is_none());
+    assert_eq!(app.metrics_state.node_delays.get("n0"), Some(&88));
+    assert_eq!(app.stats.recovery_selected, 0);
+    assert_eq!(app.stats.recovery_aborted, 1);
+    assert!(app.health.auto_switch_times.is_empty());
+    assert!(app.logger.recent(20).iter().any(|line| line
+        .message
+        .contains("recovered while awaiting confirmation")));
+}
+
+#[tokio::test]
+async fn recovery_confirm_probe_commits_a_healthy_switch() {
+    let (mut app, _dir) = test_app().await;
+    app.proxy_runtime.status = ProxyStatus::Running;
+    app.proxy_runtime.proxy = Some(test_running_proxy(1));
+    app.metrics_state.nodes = vec![tagged_node("A", "n0"), tagged_node("B", "n1")];
+    set_runtime_topology(&mut app, &["n0", "n1"], &["n0", "n1"]);
+    app.metrics_state.metrics.selection.selected = Some("auto".to_string());
+    app.metrics_state.metrics.selection.auto_now = Some("n1".to_string());
+    app.selection_state.preferred_node = Some("n0".to_string());
+    app.health.failures = HEALTH_FAILURE_THRESHOLD;
+    app.health.failure_tag = Some("n0".to_string());
+    let selection_generation = app
+        .selection_state
+        .selection_generation
+        .load(Ordering::Relaxed);
+    let proposed_at = Instant::now();
+    let mut attempt = recovery_attempt(
+        &app,
+        RecoveryPhase::AwaitingConfirm {
+            target: RecoveryTarget::Auto,
+            selection_generation,
+            proposed_at,
+            deadline: proposed_at + RECOVERY_CONFIRM_TIMEOUT,
+        },
+        "n0",
+    );
+    attempt.id = 23;
+    let generation = attempt.generation;
+    app.health.recovery_attempt = Some(attempt);
+
+    app.handle_event(AppEvent::RecoveryConfirmProbe {
+        attempt: 23,
+        epoch: app.proxy_runtime.epoch,
+        generation,
+        selection_generation,
+        target: RecoveryTarget::Auto,
+        trigger: "n0".to_string(),
+        outcome: HealthOutcome::Healthy(77),
+    })
+    .await;
+
+    assert!(app.health.recovery_attempt.is_none());
+    assert!(app.health.recovery_task.is_none());
+    assert_eq!(app.health.failures, 0);
+    assert!(app.health.failure_tag.is_none());
+    assert_eq!(app.metrics_state.node_delays.get("n1"), Some(&77));
+    assert_eq!(app.stats.recovery_selected, 1);
+    assert_eq!(app.health.auto_switch_times.len(), 1);
+    assert!(app.selection_state.preferred_node.is_none());
+    assert_eq!(
+        app.health.pending_switch_reason.as_ref().map(|item| item.0),
+        Some("recovery")
+    );
+    assert!(app
+        .logger
+        .recent(20)
+        .iter()
+        .any(|line| line.message.contains("health failover: n0 -> auto")));
+}
+
+#[tokio::test]
+async fn recovery_confirm_probe_ignores_failures_and_stale_identity() {
+    let (mut app, _dir) = test_app().await;
+    app.proxy_runtime.status = ProxyStatus::Running;
+    app.proxy_runtime.proxy = Some(test_running_proxy(1));
+    app.metrics_state.nodes = vec![tagged_node("A", "n0"), tagged_node("B", "n1")];
+    set_runtime_topology(&mut app, &["n0", "n1"], &["n0", "n1"]);
+    app.metrics_state.metrics.selection.selected = Some("auto".to_string());
+    app.metrics_state.metrics.selection.auto_now = Some("n1".to_string());
+    let selection_generation = app
+        .selection_state
+        .selection_generation
+        .load(Ordering::Relaxed);
+    let proposed_at = Instant::now();
+    let mut attempt = recovery_attempt(
+        &app,
+        RecoveryPhase::AwaitingConfirm {
+            target: RecoveryTarget::Auto,
+            selection_generation,
+            proposed_at,
+            deadline: proposed_at + RECOVERY_CONFIRM_TIMEOUT,
+        },
+        "n0",
+    );
+    attempt.id = 24;
+    let generation = attempt.generation;
+    app.health.recovery_attempt = Some(attempt);
+
+    for (attempt_id, selection_generation, outcome) in [
+        (24, selection_generation, HealthOutcome::Failed),
+        (24, selection_generation + 1, HealthOutcome::Healthy(50)),
+        (99, selection_generation, HealthOutcome::Healthy(50)),
+    ] {
+        app.handle_event(AppEvent::RecoveryConfirmProbe {
+            attempt: attempt_id,
+            epoch: app.proxy_runtime.epoch,
+            generation,
+            selection_generation,
+            target: RecoveryTarget::Auto,
+            trigger: "n0".to_string(),
+            outcome,
+        })
+        .await;
+        assert!(app.health.recovery_attempt.is_some());
+        assert_eq!(app.stats.recovery_selected, 0);
+    }
 }

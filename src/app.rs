@@ -88,6 +88,8 @@ const PROXIES_STALE: Duration = Duration::from_secs(10);
 const RECOVERY_NODE_TIMEOUT: Duration = Duration::from_secs(12);
 const RECOVERY_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
 const RECOVERY_CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
+const RECOVERY_CONFIRM_PROBE_ATTEMPTS: u32 = 3;
+const RECOVERY_CONFIRM_PROBE_GAP: Duration = Duration::from_secs(3);
 const RECOVERY_ATTEMPT_GRACE: Duration = Duration::from_secs(30);
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const HEALTH_FAILURE_THRESHOLD: u32 = 3;
@@ -220,6 +222,7 @@ fn health_outcome(result: &Result<u64, ClashError>) -> HealthOutcome {
 pub(crate) struct RecoveryProbeData {
     pub(crate) healthy: Vec<(String, u64)>,
     pub(crate) had_node_failure: bool,
+    pub(crate) trigger_recovered: Option<u64>,
 }
 
 pub(crate) enum ProxyStopOutcome {
@@ -403,6 +406,15 @@ pub enum AppEvent {
         target: RecoveryTarget,
         trigger: String,
         result: Result<(), String>,
+    },
+    RecoveryConfirmProbe {
+        attempt: u64,
+        epoch: u64,
+        generation: u64,
+        selection_generation: u64,
+        target: RecoveryTarget,
+        trigger: String,
+        outcome: HealthOutcome,
     },
     NodeDelay {
         epoch: u64,

@@ -96,6 +96,25 @@ impl App {
                     result,
                 );
             }
+            AppEvent::RecoveryConfirmProbe {
+                attempt,
+                epoch,
+                generation,
+                selection_generation,
+                target,
+                trigger,
+                outcome,
+            } => {
+                self.handle_recovery_confirm_probe(
+                    attempt,
+                    epoch,
+                    generation,
+                    selection_generation,
+                    target,
+                    trigger,
+                    outcome,
+                );
+            }
             AppEvent::ProxyIps { epoch, ips, errors } => {
                 if epoch != self.proxy_runtime.epoch {
                     return;
