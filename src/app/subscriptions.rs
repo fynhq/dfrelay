@@ -834,6 +834,21 @@ impl App {
                     .iter()
                     .any(|config| &config.id == id)
             });
+        let failed_details: Vec<String> = ordered
+            .iter()
+            .filter(|runtime| runtime.config.enabled)
+            .filter_map(|runtime| {
+                runtime.error.as_ref().map(|error| {
+                    format!(
+                        "subscription {} refresh failed: {error}",
+                        runtime.config.name
+                    )
+                })
+            })
+            .collect();
+        for detail in failed_details {
+            self.logger.app(LogLevel::Warn, detail);
+        }
         if self.handle_suspicious_subscription_result(&ordered, true) {
             if recovery_refresh {
                 self.health.recovery_refresh_pending = true;

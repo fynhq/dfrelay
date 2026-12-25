@@ -429,6 +429,9 @@ async fn partial_subscription_refresh_does_not_report_full_success() {
         .recent(20)
         .iter()
         .any(|line| line.message.contains("1 subscription source(s) failed")));
+    assert!(app.logger.recent(20).iter().any(|line| line
+        .message
+        .contains("subscription failed refresh failed: timeout")));
 }
 
 #[tokio::test]
