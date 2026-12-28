@@ -93,6 +93,7 @@ impl App {
                         node_count: runtime.nodes.len(),
                         unsupported_count: runtime.unsupported_count,
                         last_updated: runtime.last_updated.clone(),
+                        userinfo: runtime.userinfo,
                         error: runtime.error.clone().map(sanitize_owned),
                         stale: runtime.stale,
                     })

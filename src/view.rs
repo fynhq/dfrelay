@@ -43,6 +43,8 @@ pub struct SubscriptionView {
     pub node_count: usize,
     pub unsupported_count: usize,
     pub last_updated: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub userinfo: Option<crate::subscription::SubscriptionUserinfo>,
     pub error: Option<String>,
     pub stale: bool,
 }

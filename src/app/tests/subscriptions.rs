@@ -1,6 +1,31 @@
 use super::*;
 
 #[tokio::test]
+async fn subscription_view_exposes_userinfo_snapshot() {
+    let (mut app, _dir) = test_app().await;
+    let config = SubscriptionConfig {
+        id: "sub".to_string(),
+        name: "sub".to_string(),
+        url: "https://example.com/sub".to_string(),
+        enabled: true,
+    };
+    app.config.subscriptions = vec![config.clone()];
+    app.ui_state.page = Page::Subscriptions;
+    let userinfo = crate::subscription::SubscriptionUserinfo {
+        upload: Some(1024),
+        download: Some(2048),
+        total: Some(10 * 1024 * 1024),
+        expire: Some(1_893_499_200),
+    };
+    let mut runtime = empty_runtime(config);
+    runtime.userinfo = Some(userinfo);
+    app.subscription_state.subscriptions = vec![runtime];
+    let view = app.view();
+    assert_eq!(view.subscriptions.len(), 1);
+    assert_eq!(view.subscriptions[0].userinfo, Some(userinfo));
+}
+
+#[tokio::test]
 async fn stale_subscription_refresh_results_are_ignored() {
     let (mut app, _dir) = test_app().await;
     let config = SubscriptionConfig {

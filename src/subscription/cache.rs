@@ -10,7 +10,7 @@ use crate::config::SubscriptionConfig;
 use crate::fsutil;
 
 use super::model::Node;
-use super::SubscriptionRuntime;
+use super::{SubscriptionRuntime, SubscriptionUserinfo};
 
 const CACHE_VERSION: u32 = 2;
 
@@ -26,6 +26,8 @@ struct CachedSubscription {
     url_hash: String,
     #[serde(default)]
     last_updated: Option<String>,
+    #[serde(default)]
+    userinfo: Option<SubscriptionUserinfo>,
     #[serde(default)]
     nodes: Vec<Node>,
     #[serde(default)]
@@ -46,6 +48,8 @@ struct CachedSubscriptionRef<'a> {
     id: &'a str,
     url_hash: Cow<'a, str>,
     last_updated: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    userinfo: Option<&'a SubscriptionUserinfo>,
     nodes: &'a [Node],
     unsupported_count: usize,
     unsupported_reasons: &'a BTreeMap<String, usize>,
@@ -83,6 +87,7 @@ pub fn load(path: &Path, configs: &[SubscriptionConfig]) -> Vec<SubscriptionRunt
                 unsupported_count: cached.unsupported_count,
                 unsupported_reasons: cached.unsupported_reasons,
                 last_updated: cached.last_updated,
+                userinfo: cached.userinfo,
                 error: None,
                 error_kind: None,
                 retry_after_secs: None,
@@ -111,6 +116,7 @@ pub fn save(path: &Path, runtimes: &[SubscriptionRuntime]) -> std::io::Result<()
                     None => Cow::Owned(url_hash(&runtime.config.url)),
                 },
                 last_updated: runtime.last_updated.as_deref(),
+                userinfo: runtime.userinfo.as_ref(),
                 nodes: &runtime.nodes,
                 unsupported_count: runtime.unsupported_count,
                 unsupported_reasons: &runtime.unsupported_reasons,
@@ -164,6 +170,7 @@ mod tests {
             unsupported_count: 0,
             unsupported_reasons: std::collections::BTreeMap::new(),
             last_updated: Some("2026-10-29 10:00:00".to_string()),
+            userinfo: None,
             error: None,
             error_kind: None,
             retry_after_secs: None,
@@ -206,6 +213,35 @@ mod tests {
         save(&path, &[failed]).unwrap();
         assert!(load(&path, &[new]).is_empty());
         assert_eq!(load(&path, &[old]).len(), 1);
+    }
+
+    #[test]
+    fn roundtrip_keeps_userinfo_and_legacy_cache_loads_without_it() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("cache.json");
+        let config = config("one", "https://example.com/sub");
+        let mut cached = runtime(config.clone());
+        let userinfo = SubscriptionUserinfo {
+            upload: Some(1),
+            download: Some(2),
+            total: Some(10),
+            expire: Some(1_893_499_200),
+        };
+        cached.userinfo = Some(userinfo);
+        save(&path, &[cached]).unwrap();
+        let loaded = load(&path, std::slice::from_ref(&config));
+        assert_eq!(loaded[0].userinfo, Some(userinfo));
+
+        let mut value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        value["subscriptions"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("userinfo");
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let loaded = load(&path, &[config]);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].userinfo, None);
     }
 
     #[cfg(unix)]

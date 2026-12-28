@@ -587,6 +587,7 @@ fn empty_runtime(config: SubscriptionConfig) -> SubscriptionRuntime {
         unsupported_count: 0,
         unsupported_reasons: std::collections::BTreeMap::new(),
         last_updated: None,
+        userinfo: None,
         error: None,
         error_kind: None,
         retry_after_secs: None,

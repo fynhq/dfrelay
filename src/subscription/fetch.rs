@@ -4,11 +4,15 @@ use std::time::Duration;
 use reqwest::Client;
 use url::Host;
 
+use super::SubscriptionUserinfo;
+
 pub const DEFAULT_USER_AGENT: &str = "clash.meta";
 pub const DEFAULT_MAX_BYTES: usize = 10 * 1024 * 1024;
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REDIRECTS: usize = 5;
 const MAX_RETRY_AFTER_SECS: u64 = 24 * 60 * 60;
+const MAX_USERINFO_BYTES: usize = 1024;
+const MAX_USERINFO_DIGITS: usize = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxyFallback {
@@ -38,7 +42,14 @@ impl Default for FetchOptions {
 #[derive(Debug)]
 pub struct FetchResult {
     pub body: String,
+    pub userinfo: Option<SubscriptionUserinfo>,
     pub via_proxy: bool,
+}
+
+#[derive(Debug)]
+struct FetchedPayload {
+    body: String,
+    userinfo: Option<SubscriptionUserinfo>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -92,14 +103,16 @@ pub async fn fetch_subscription(
     options: &FetchOptions,
 ) -> Result<FetchResult, FetchError> {
     match fetch_attempt(url, options, false).await {
-        Ok(body) => Ok(FetchResult {
-            body,
+        Ok(fetched) => Ok(FetchResult {
+            body: fetched.body,
+            userinfo: fetched.userinfo,
             via_proxy: false,
         }),
         Err(err) if err.allows_proxy_fallback() && options.proxy_fallback.is_some() => {
             match fetch_attempt(url, options, true).await {
-                Ok(body) => Ok(FetchResult {
-                    body,
+                Ok(fetched) => Ok(FetchResult {
+                    body: fetched.body,
+                    userinfo: fetched.userinfo,
                     via_proxy: true,
                 }),
                 Err(proxy_err) => Err(FetchError::Fallback {
@@ -116,7 +129,7 @@ async fn fetch_attempt(
     url: &str,
     options: &FetchOptions,
     via_proxy: bool,
-) -> Result<String, FetchError> {
+) -> Result<FetchedPayload, FetchError> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err(FetchError::InvalidUrl);
     }
@@ -184,9 +197,59 @@ async fn fetch_attempt(
                 retry_after_secs: retry_after_secs(response.headers()),
             });
         }
-        return read_body(response, options).await;
+        let userinfo = parse_userinfo(response.headers());
+        let body = read_body(response, options).await?;
+        return Ok(FetchedPayload { body, userinfo });
     }
     Err(FetchError::InvalidUrl)
+}
+
+fn parse_userinfo(headers: &reqwest::header::HeaderMap) -> Option<SubscriptionUserinfo> {
+    headers
+        .get_all("subscription-userinfo")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(parse_userinfo_value)
+}
+
+fn parse_userinfo_value(raw: &str) -> Option<SubscriptionUserinfo> {
+    if raw.len() > MAX_USERINFO_BYTES {
+        return None;
+    }
+    let mut info = SubscriptionUserinfo::default();
+    let mut found = false;
+    for part in raw.split(';') {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() || value.len() > MAX_USERINFO_DIGITS {
+            continue;
+        }
+        let Ok(value) = value.parse::<u64>() else {
+            continue;
+        };
+        match key.trim().to_ascii_lowercase().as_str() {
+            "upload" => {
+                info.upload = Some(value);
+                found = true;
+            }
+            "download" => {
+                info.download = Some(value);
+                found = true;
+            }
+            "total" => {
+                info.total = Some(value);
+                found = true;
+            }
+            "expire" => {
+                info.expire = Some(value);
+                found = true;
+            }
+            _ => {}
+        }
+    }
+    found.then_some(info)
 }
 
 async fn fetch_hop(
@@ -584,6 +647,88 @@ mod tests {
         let text = err.to_string();
         assert!(!text.contains("secret"), "{text}");
         assert!(!text.contains("/sub"), "{text}");
+    }
+
+    #[test]
+    fn parses_subscription_userinfo_pairs() {
+        let info = parse_userinfo_value(
+            " Upload = 1024 ; download=2048; total=10737418240; expire=1893499200; extra=x",
+        )
+        .unwrap();
+        assert_eq!(
+            info,
+            SubscriptionUserinfo {
+                upload: Some(1024),
+                download: Some(2048),
+                total: Some(10_737_418_240),
+                expire: Some(1_893_499_200),
+            }
+        );
+        let partial = parse_userinfo_value("upload=oops; TOTAL=10; expire=-1").unwrap();
+        assert_eq!(
+            partial,
+            SubscriptionUserinfo {
+                total: Some(10),
+                ..SubscriptionUserinfo::default()
+            }
+        );
+        assert_eq!(parse_userinfo_value(""), None);
+        assert_eq!(parse_userinfo_value("garbage"), None);
+        assert_eq!(
+            parse_userinfo_value("total=abc; expire=18446744073709551616"),
+            None
+        );
+        let oversized = format!("upload=1; {}", "x".repeat(MAX_USERINFO_BYTES));
+        assert_eq!(parse_userinfo_value(&oversized), None);
+    }
+
+    async fn serve_http(response: &'static str) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buffer).await;
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()).await;
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn fetch_captures_subscription_userinfo_header() {
+        let addr = serve_http(
+            "HTTP/1.1 200 OK\r\nSubscription-Userinfo: upload=1024; download=2048; total=10485760; expire=1893499200\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+        )
+        .await;
+        let result = fetch_subscription(&format!("http://{addr}/sub"), &FetchOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(result.body, "hello");
+        assert!(!result.via_proxy);
+        assert_eq!(
+            result.userinfo,
+            Some(SubscriptionUserinfo {
+                upload: Some(1024),
+                download: Some(2048),
+                total: Some(10 * 1024 * 1024),
+                expire: Some(1_893_499_200),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_subscription_userinfo_header_does_not_fail_the_fetch() {
+        let addr = serve_http(
+            "HTTP/1.1 200 OK\r\nsubscription-userinfo: upload=bad; total=-1\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+        )
+        .await;
+        let result = fetch_subscription(&format!("http://{addr}/sub"), &FetchOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(result.body, "hello");
+        assert_eq!(result.userinfo, None);
     }
 
     #[test]

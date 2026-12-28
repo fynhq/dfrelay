@@ -315,6 +315,7 @@ mod tests {
             unsupported_count: 0,
             unsupported_reasons: std::collections::BTreeMap::new(),
             last_updated: Some(last_updated),
+            userinfo: None,
             error: None,
             error_kind: None,
             retry_after_secs: None,

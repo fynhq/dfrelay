@@ -87,6 +87,7 @@ async fn tables_keep_two_spaces_between_columns_and_one_at_the_right_edge() {
             node_count: 8,
             unsupported_count: 0,
             last_updated: Some("2026-10-31 12:34:56".to_string()),
+            userinfo: None,
             error: None,
             stale: false,
         }];
@@ -171,6 +172,7 @@ async fn list_headers_fit_at_sixty_columns_in_every_language() {
             node_count: 8,
             unsupported_count: 0,
             last_updated: Some("2026-10-31 12:34:56".to_string()),
+            userinfo: None,
             error: None,
             stale: false,
         }];
@@ -231,6 +233,167 @@ async fn subscriptions_title_shows_pending_apply_diff() {
     assert!(compact.contains("-1"), "{compact}");
 }
 
+fn subscription_view(
+    name: &str,
+    userinfo: Option<crate::subscription::SubscriptionUserinfo>,
+) -> crate::view::SubscriptionView {
+    crate::view::SubscriptionView {
+        name: name.to_string(),
+        url: format!("https://example.com/{name}"),
+        enabled: true,
+        node_count: 8,
+        unsupported_count: 0,
+        last_updated: Some("2026-12-28 10:00:00".to_string()),
+        userinfo,
+        error: None,
+        stale: false,
+    }
+}
+
+fn gib(value: u64) -> u64 {
+    value * 1024 * 1024 * 1024
+}
+
+fn sample_userinfo() -> crate::subscription::SubscriptionUserinfo {
+    crate::subscription::SubscriptionUserinfo {
+        upload: Some(gib(1)),
+        download: Some(gib(2)),
+        total: Some(gib(10)),
+        expire: Some(1_893_499_200),
+    }
+}
+
+fn bottom_border_row(view: &View, width: u16, height: u16) -> String {
+    rendered_rows(view, width, height)
+        .into_iter()
+        .rev()
+        .map(|row| row.join(""))
+        .find(|row| row.starts_with('└'))
+        .expect("bottom border row")
+}
+
+#[tokio::test]
+async fn subscriptions_show_selected_traffic_on_the_bottom_border() {
+    let (app, _dir) = test_app(Lang::En).await;
+    let mut view = app.view();
+    view.page = Page::Subscriptions;
+    view.subscriptions = vec![
+        subscription_view("first", Some(sample_userinfo())),
+        subscription_view("second", None),
+    ];
+    view.selected = 0;
+    let border = bottom_border_row(&view, 100, 30);
+    assert!(
+        border.contains("Traffic 3.0 G / 10.0 G · Left 7.0 G · Expires 2030-01-01"),
+        "{border}"
+    );
+    assert!(border.ends_with('┘'), "{border}");
+
+    view.selected = 1;
+    let border = bottom_border_row(&view, 100, 30);
+    assert!(!border.contains("Traffic"), "{border}");
+    assert!(!border.contains("2030-01-01"), "{border}");
+
+    view.subscriptions[1].userinfo = Some(sample_userinfo());
+    let border = bottom_border_row(&view, 100, 30);
+    assert!(border.contains("Left 7.0 G"), "{border}");
+}
+
+#[test]
+fn subscription_traffic_title_handles_missing_and_expired_fields() {
+    let en = Lang::En.text();
+    let now = 1_893_499_201;
+    assert_eq!(
+        subscription_traffic_title(en, sample_userinfo(), 100, now).unwrap(),
+        "Traffic 3.0 G / 10.0 G · Left 7.0 G · Expired 2030-01-01"
+    );
+
+    let used_only = crate::subscription::SubscriptionUserinfo {
+        upload: Some(gib(1)),
+        download: Some(gib(1)),
+        total: Some(0),
+        expire: Some(0),
+    };
+    assert_eq!(
+        subscription_traffic_title(en, used_only, 100, now).unwrap(),
+        "Used 2.0 G"
+    );
+
+    let over_quota = crate::subscription::SubscriptionUserinfo {
+        upload: Some(gib(4)),
+        download: Some(gib(3)),
+        total: Some(gib(5)),
+        expire: None,
+    };
+    assert_eq!(
+        subscription_traffic_title(en, over_quota, 100, now).unwrap(),
+        "Traffic 7.0 G / 5.0 G · Left 0 B"
+    );
+
+    let empty = crate::subscription::SubscriptionUserinfo {
+        upload: None,
+        download: None,
+        total: Some(0),
+        expire: Some(0),
+    };
+    assert_eq!(subscription_traffic_title(en, empty, 100, now), None);
+
+    let broken_expire = crate::subscription::SubscriptionUserinfo {
+        total: Some(gib(10)),
+        expire: Some(u64::MAX),
+        ..Default::default()
+    };
+    assert_eq!(
+        subscription_traffic_title(en, broken_expire, 100, now).unwrap(),
+        "Traffic 0 B / 10.0 G · Left 10.0 G"
+    );
+}
+
+#[test]
+fn subscription_traffic_title_degrades_for_narrow_widths() {
+    for lang in Lang::ALL {
+        let text = lang.text();
+        let now = 1_893_499_200;
+        let full = subscription_traffic_title(text, sample_userinfo(), 56, now)
+            .unwrap_or_else(|| panic!("{lang:?}: full title missing"));
+        assert!(
+            UnicodeWidthStr::width(full.as_str()) <= 56,
+            "{lang:?}: {full}"
+        );
+        let compact = subscription_traffic_title(text, sample_userinfo(), 40, now)
+            .unwrap_or_else(|| panic!("{lang:?}: compact title missing"));
+        assert!(
+            UnicodeWidthStr::width(compact.as_str()) <= 40,
+            "{lang:?}: {compact}"
+        );
+        assert!(compact.contains("7.0 G"), "{lang:?}: {compact}");
+        assert_eq!(
+            subscription_traffic_title(text, sample_userinfo(), 8, now),
+            None
+        );
+    }
+}
+
+#[tokio::test]
+async fn subscriptions_fit_traffic_on_small_terminals_in_every_language() {
+    for lang in Lang::ALL {
+        let (app, _dir) = test_app(lang).await;
+        let mut view = app.view();
+        view.page = Page::Subscriptions;
+        view.subscriptions = vec![subscription_view("example", Some(sample_userinfo()))];
+        view.selected = 0;
+        let rows = rendered_rows(&view, 60, 16);
+        let border = rows
+            .iter()
+            .rev()
+            .map(|row| row.join(""))
+            .find(|row| row.starts_with('└'))
+            .unwrap_or_else(|| panic!("{lang:?}: bottom border row"));
+        assert!(border.contains("7.0 G"), "{lang:?}: {border}");
+        assert!(border.ends_with('┘'), "{lang:?}: {border}");
+    }
+}
+
 #[tokio::test]
 async fn subscriptions_scroll_long_name_url_and_status_text() {
     let (app, _dir) = test_app(Lang::En).await;
@@ -246,6 +409,7 @@ async fn subscriptions_scroll_long_name_url_and_status_text() {
         node_count: 8,
         unsupported_count: 0,
         last_updated: Some(status.clone()),
+        userinfo: None,
         error: None,
         stale: false,
     }];
@@ -554,6 +718,7 @@ async fn subscriptions_keep_timestamp_when_some_nodes_are_unsupported() {
         node_count: 8,
         unsupported_count: 2,
         last_updated: Some("2026-10-31 12:34:56".to_string()),
+        userinfo: None,
         error: None,
         stale: false,
     }];

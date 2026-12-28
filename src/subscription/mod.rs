@@ -72,6 +72,18 @@ impl SubscriptionErrorKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionUserinfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expire: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubscriptionRuntime {
     pub config: SubscriptionConfig,
@@ -82,6 +94,8 @@ pub struct SubscriptionRuntime {
     #[serde(default)]
     pub unsupported_reasons: BTreeMap<String, usize>,
     pub last_updated: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub userinfo: Option<SubscriptionUserinfo>,
     pub error: Option<String>,
     #[serde(default)]
     pub error_kind: Option<SubscriptionErrorKind>,
@@ -123,6 +137,7 @@ pub async fn refresh_one(
                             .strftime("%Y-%m-%d %H:%M:%S")
                             .to_string(),
                     ),
+                    userinfo: fetched.userinfo,
                     error: None,
                     error_kind: None,
                     retry_after_secs: None,
@@ -162,6 +177,7 @@ fn failed_runtime(
                 unsupported_count: previous.unsupported_count,
                 unsupported_reasons: previous.unsupported_reasons.clone(),
                 last_updated: previous.last_updated.clone(),
+                userinfo: previous.userinfo,
                 error: Some(error),
                 error_kind: Some(error_kind),
                 retry_after_secs,
@@ -176,6 +192,7 @@ fn failed_runtime(
             unsupported_count: 0,
             unsupported_reasons: BTreeMap::new(),
             last_updated: None,
+            userinfo: None,
             error: Some(error),
             error_kind: Some(error_kind),
             retry_after_secs,
@@ -367,6 +384,7 @@ mod tests {
             unsupported_count: 0,
             unsupported_reasons: BTreeMap::new(),
             last_updated: None,
+            userinfo: None,
             error: None,
             error_kind: None,
             retry_after_secs: None,
@@ -429,7 +447,8 @@ mod tests {
 
     #[test]
     fn failed_refresh_keeps_previous_nodes_as_stale() {
-        let previous = runtime(vec![node("A", "same")]);
+        let mut previous = runtime(vec![node("A", "same")]);
+        previous.userinfo = Some(userinfo());
         let failed = failed_runtime(
             previous.config.clone(),
             Some(&previous),
@@ -440,6 +459,7 @@ mod tests {
         assert_eq!(failed.nodes.len(), 1);
         assert!(failed.stale);
         assert_eq!(failed.error.as_deref(), Some("timeout"));
+        assert_eq!(failed.userinfo, previous.userinfo);
 
         let first_failure = failed_runtime(
             previous.config.clone(),
@@ -468,7 +488,24 @@ mod tests {
         assert_eq!(failed.nodes[0].tag, previous.nodes[0].tag);
     }
 
+    fn userinfo() -> SubscriptionUserinfo {
+        SubscriptionUserinfo {
+            upload: Some(1024),
+            download: Some(2048),
+            total: Some(10 * 1024 * 1024),
+            expire: Some(1_893_499_200),
+        }
+    }
+
     async fn serve_subscription(body: Vec<u8>, requests: usize) -> std::net::SocketAddr {
+        serve_subscription_with_header(body, None, requests).await
+    }
+
+    async fn serve_subscription_with_header(
+        body: Vec<u8>,
+        extra_header: Option<&'static str>,
+        requests: usize,
+    ) -> std::net::SocketAddr {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
@@ -480,8 +517,11 @@ mod tests {
                 };
                 let mut buffer = [0u8; 2048];
                 let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buffer).await;
+                let extra = extra_header
+                    .map(|header| format!("{header}\r\n"))
+                    .unwrap_or_default();
                 let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, header.as_bytes()).await;
@@ -489,6 +529,28 @@ mod tests {
             }
         });
         addr
+    }
+
+    #[tokio::test]
+    async fn refresh_one_records_subscription_userinfo() {
+        let body = b"ss://YWVzLTEyOC1nY206c2VjcmV0@example.com:443#a".to_vec();
+        let addr = serve_subscription_with_header(
+            body,
+            Some(
+                "Subscription-Userinfo: upload=1024; download=2048; total=10485760; expire=1893499200",
+            ),
+            1,
+        )
+        .await;
+        let config = SubscriptionConfig {
+            id: "id".to_string(),
+            name: "test".to_string(),
+            url: format!("http://{addr}/sub"),
+            enabled: true,
+        };
+        let runtime = refresh_one(config, &FetchOptions::default(), None).await;
+        assert!(runtime.error.is_none(), "{:?}", runtime.error);
+        assert_eq!(runtime.userinfo, Some(userinfo()));
     }
 
     #[tokio::test]

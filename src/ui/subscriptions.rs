@@ -1,4 +1,5 @@
 use super::*;
+use crate::subscription::SubscriptionUserinfo;
 
 pub(super) fn render_subscriptions(
     frame: &mut Frame,
@@ -28,6 +29,22 @@ pub(super) fn render_subscriptions(
     let selected = view
         .selected
         .min(view.subscriptions.len().saturating_sub(1));
+    let traffic_title = view
+        .subscriptions
+        .get(selected)
+        .and_then(|subscription| subscription.userinfo)
+        .and_then(|userinfo| {
+            subscription_traffic_title(
+                text,
+                userinfo,
+                area.width.saturating_sub(4) as usize,
+                jiff::Timestamp::now().as_second(),
+            )
+        });
+    let block = match traffic_title {
+        Some(title) => block.title_bottom(Line::from(format!(" {title} ")).right_aligned()),
+        None => block,
+    };
     let (start, end) = visible_row_range(
         view.subscriptions.len(),
         selected,
@@ -132,4 +149,82 @@ pub(super) fn subscription_value_widths(area: Rect) -> (usize, usize) {
         .spacing(TABLE_COLUMN_SPACING)
         .split(Rect::new(0, 0, columns_width, 1));
     (columns[1].width as usize, columns[3].width as usize)
+}
+
+fn traffic_expiry_text(text: &Text, expire: u64, now_secs: i64) -> Option<String> {
+    let expire = i64::try_from(expire).ok().filter(|value| *value > 0)?;
+    let timestamp = jiff::Timestamp::from_second(expire).ok()?;
+    let date = timestamp
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .strftime("%Y-%m-%d")
+        .to_string();
+    let label = if expire <= now_secs {
+        text.subscriptions_traffic_expired
+    } else {
+        text.subscriptions_traffic_expires
+    };
+    Some(format!("{label} {date}"))
+}
+
+pub(super) fn subscription_traffic_title(
+    text: &Text,
+    userinfo: SubscriptionUserinfo,
+    max_width: usize,
+    now_secs: i64,
+) -> Option<String> {
+    let used = userinfo
+        .upload
+        .unwrap_or(0)
+        .saturating_add(userinfo.download.unwrap_or(0));
+    let total = userinfo.total.filter(|total| *total > 0);
+    let usage = match total {
+        Some(total) => Some(format!(
+            "{} {} / {}",
+            text.subscriptions_traffic,
+            format_bytes(used),
+            format_bytes(total)
+        )),
+        None if userinfo.upload.is_some() || userinfo.download.is_some() => Some(format!(
+            "{} {}",
+            text.subscriptions_traffic_used,
+            format_bytes(used)
+        )),
+        None => None,
+    };
+    let remaining = total.map(|total| {
+        format!(
+            "{} {}",
+            text.subscriptions_traffic_remaining,
+            format_bytes(total.saturating_sub(used))
+        )
+    });
+    let expiry = userinfo
+        .expire
+        .and_then(|expire| traffic_expiry_text(text, expire, now_secs));
+    let mut parts = Vec::new();
+    if let Some(segment) = usage.as_deref() {
+        parts.push(segment);
+    }
+    if let Some(segment) = remaining.as_deref() {
+        parts.push(segment);
+    }
+    if let Some(segment) = expiry.as_deref() {
+        parts.push(segment);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let full = parts.join(" · ");
+    if UnicodeWidthStr::width(full.as_str()) <= max_width {
+        return Some(full);
+    }
+    let mut compact_parts = Vec::new();
+    if let Some(segment) = remaining.as_deref().or(usage.as_deref()) {
+        compact_parts.push(segment);
+    }
+    if let Some(segment) = expiry.as_deref() {
+        compact_parts.push(segment);
+    }
+    let compact = compact_parts.join(" · ");
+    (UnicodeWidthStr::width(compact.as_str()) <= max_width).then_some(compact)
 }
