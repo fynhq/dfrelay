@@ -29,7 +29,7 @@ impl BinaryManager {
                     LogLevel::Warn,
                     format!("GitHub release API unavailable: {err}"),
                 );
-                BinaryError::ManualRequired
+                err
             })?;
         let digest = asset.digest.clone().ok_or(BinaryError::ManualRequired)?;
 
@@ -88,7 +88,11 @@ impl BinaryManager {
                         LogLevel::Warn,
                         format!("download attempt {kind} failed: {err}"),
                     );
+                    let retryable = is_retryable_download_error(&err);
                     last_failure = Some(err);
+                    if !retryable {
+                        break;
+                    }
                 }
             }
         }
@@ -149,13 +153,23 @@ pub(crate) fn download_attempts<'a>(
     let mut attempts = Vec::new();
     for channel in clients {
         attempts.push((channel.channel.label(), &channel.client, url.to_string()));
-    }
-    if let Some(first) = clients.first() {
         for prefix in mirrors {
-            attempts.push(("mirror", &first.client, mirror_url(prefix, url)));
+            attempts.push(("mirror", &channel.client, mirror_url(prefix, url)));
         }
     }
     attempts
+}
+
+fn is_retryable_download_error(err: &BinaryError) -> bool {
+    match err {
+        BinaryError::Network(_) | BinaryError::DigestMismatch { .. } | BinaryError::Archive(_) => {
+            true
+        }
+        BinaryError::Http(status) => {
+            *status == 408 || *status == 429 || (500..=599).contains(status)
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn download_clients(config: &Config) -> Result<Vec<ChannelClient>, BinaryError> {
@@ -329,6 +343,26 @@ pub(super) fn redirect_target(current: &str, location: &str) -> Result<String, B
             "download redirected to a non-HTTPS URL".to_string(),
         ));
     }
+    match target.host() {
+        Some(url::Host::Ipv4(ip)) if crate::subscription::fetch::is_blocked_target(&ip.into()) => {
+            return Err(BinaryError::Network(
+                "download redirected to a non-public address".to_string(),
+            ));
+        }
+        Some(url::Host::Ipv6(ip)) if crate::subscription::fetch::is_blocked_target(&ip.into()) => {
+            return Err(BinaryError::Network(
+                "download redirected to a non-public address".to_string(),
+            ));
+        }
+        Some(url::Host::Domain(domain))
+            if domain.eq_ignore_ascii_case("localhost") || domain.ends_with(".localhost") =>
+        {
+            return Err(BinaryError::Network(
+                "download redirected to a non-public address".to_string(),
+            ));
+        }
+        _ => {}
+    }
     Ok(target.to_string())
 }
 
@@ -382,15 +416,7 @@ async fn fetch_latest_release(client: &Client, api: &str) -> Result<ReleaseAsset
         .map_err(BinaryError::Network)?;
     let value: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|err| BinaryError::Network(err.to_string()))?;
-    let version = value
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .trim_start_matches('v')
-        .to_string();
-    let asset = release_asset(&value, std::env::consts::OS, std::env::consts::ARCH)
-        .ok_or(BinaryError::NoAsset)?;
-    Ok(ReleaseAsset { version, ..asset })
+    release_asset(&value, std::env::consts::OS, std::env::consts::ARCH).ok_or(BinaryError::NoAsset)
 }
 
 pub(super) fn release_asset(
@@ -442,6 +468,20 @@ pub fn mirror_url(prefix: &str, github_url: &str) -> String {
 }
 
 async fn download_and_verify(
+    client: &Client,
+    url: &str,
+    expected_digest: &str,
+    dir: &Path,
+) -> Result<TempAsset, BinaryError> {
+    tokio::time::timeout(
+        DOWNLOAD_TOTAL_TIMEOUT,
+        download_and_verify_inner(client, url, expected_digest, dir),
+    )
+    .await
+    .map_err(|_| BinaryError::Network("download timed out".to_string()))?
+}
+
+async fn download_and_verify_inner(
     client: &Client,
     url: &str,
     expected_digest: &str,

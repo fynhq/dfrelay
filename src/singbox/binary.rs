@@ -11,7 +11,8 @@ use crate::fsutil;
 const GITHUB_API_LATEST: &str = "https://api.github.com/repos/SagerNet/sing-box/releases/latest";
 const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
-const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_ASSET_BYTES: usize = 100 * 1024 * 1024;
 const MAX_MANUAL_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_ZIP_ENTRIES: usize = 4096;
@@ -37,6 +38,8 @@ struct InstallJournal {
     old_binary_sha256: Option<String>,
     #[serde(default)]
     new_binary_sha256: Option<String>,
+    #[serde(default)]
+    previous_metadata: Option<String>,
     old_size: Option<u64>,
     new_size: u64,
 }

@@ -19,7 +19,10 @@ impl BinaryManager {
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if name.starts_with(".asset") && name.ends_with(".tmp") {
+            if (name.starts_with(".asset") && name.ends_with(".tmp"))
+                || name == "sing-box.new"
+                || name == "sing-box.recovered"
+            {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -78,7 +81,10 @@ impl BinaryManager {
         }
         let checksum = read_sidecar_checksum(path)?;
         if let Some(expected) = checksum.as_deref() {
-            let actual = sha256_file(path)?;
+            let source = path.to_path_buf();
+            let actual = tokio::task::spawn_blocking(move || sha256_file(&source))
+                .await
+                .map_err(blocking_join_error)??;
             if !actual.eq_ignore_ascii_case(expected) {
                 return Err(BinaryError::DigestMismatch {
                     expected: expected.to_string(),
@@ -88,7 +94,22 @@ impl BinaryManager {
         }
         let (temp, actual_version) = self.prepare_temp_binary(path, path).await?;
         let verified = checksum.is_some();
-        let metadata = self.install_temp_binary(&temp, &actual_version, path, verified, logger)?;
+        let manager = self.clone();
+        let temp_copy = temp.clone();
+        let version_copy = actual_version.clone();
+        let source = path.to_path_buf();
+        let worker_logger = logger.clone();
+        let metadata = tokio::task::spawn_blocking(move || {
+            manager.install_temp_binary(
+                &temp_copy,
+                &version_copy,
+                &source,
+                verified,
+                &worker_logger,
+            )
+        })
+        .await
+        .map_err(blocking_join_error)??;
         logger.app(
             LogLevel::Info,
             format!(
@@ -210,7 +231,23 @@ impl BinaryManager {
                 actual: version,
             });
         }
-        self.install_temp_binary(&temp, &version, Path::new(&asset.url), verified, logger)
+        let manager = self.clone();
+        let temp_copy = temp.clone();
+        let version_copy = version.clone();
+        let source = PathBuf::from(&asset.url);
+        let worker_logger = logger.clone();
+        let metadata = tokio::task::spawn_blocking(move || {
+            manager.install_temp_binary(
+                &temp_copy,
+                &version_copy,
+                &source,
+                verified,
+                &worker_logger,
+            )
+        })
+        .await
+        .map_err(blocking_join_error)??;
+        Ok(metadata)
     }
 
     async fn prepare_temp_binary(
@@ -218,7 +255,12 @@ impl BinaryManager {
         name: &Path,
         source: &Path,
     ) -> Result<(PathBuf, String), BinaryError> {
-        let temp = self.extract_temp_binary(name, source)?;
+        let manager = self.clone();
+        let name = name.to_path_buf();
+        let source = source.to_path_buf();
+        let temp = tokio::task::spawn_blocking(move || manager.extract_temp_binary(&name, &source))
+            .await
+            .map_err(blocking_join_error)??;
         let version = match self.version(&temp).await {
             Ok(version) => version,
             Err(err) => {
@@ -334,6 +376,7 @@ impl BinaryManager {
         self.recover_interrupted_install(&target, &previous);
 
         let current_metadata = fs::read_to_string(self.paths.binary_metadata()).ok();
+        let previous_metadata = fs::read_to_string(self.paths.previous_binary_metadata()).ok();
         let had_target = target.is_file();
         let old_binary_sha256 = had_target.then(|| sha256_file(&target).ok()).flatten();
         let new_binary_sha256 = sha256_file(temp)?;
@@ -354,6 +397,7 @@ impl BinaryManager {
             new_metadata: metadata.clone(),
             old_binary_sha256,
             new_binary_sha256: Some(new_binary_sha256),
+            previous_metadata: previous_metadata.clone(),
             old_size,
             new_size,
         })?;
@@ -383,7 +427,12 @@ impl BinaryManager {
         }
 
         let previous_archive_error = if had_target {
-            self.archive_previous_binary(&staging, &previous, current_metadata.as_deref())
+            self.archive_previous_binary(
+                &staging,
+                &previous,
+                current_metadata.as_deref(),
+                previous_metadata,
+            )
         } else {
             None
         };
@@ -406,9 +455,9 @@ impl BinaryManager {
         staging: &Path,
         previous: &Path,
         current_metadata: Option<&str>,
+        saved_metadata: Option<String>,
     ) -> Option<String> {
         let metadata_path = self.paths.previous_binary_metadata();
-        let saved_metadata = fs::read_to_string(&metadata_path).ok();
         let metadata_result = match current_metadata {
             Some(text) => fsutil::write_private_atomic(&metadata_path, text.as_bytes()),
             None => remove_file_if_exists(&metadata_path),
@@ -529,15 +578,10 @@ impl BinaryManager {
                         staging,
                         previous,
                         journal.old_metadata.as_deref(),
+                        journal.previous_metadata.clone(),
                     );
                 }
             } else if staging_exists {
-                self.preserve_recovered(staging);
-            }
-            return;
-        }
-        if journal_target_is_old(target, journal) {
-            if staging_exists {
                 self.preserve_recovered(staging);
             }
             return;
@@ -792,29 +836,8 @@ fn journal_target_is_new(target: &Path, journal: &InstallJournal) -> bool {
     false
 }
 
-fn journal_target_is_old(target: &Path, journal: &InstallJournal) -> bool {
-    let actual = sha256_file(target).ok();
-    if hash_matches(journal.old_binary_sha256.as_deref(), actual.as_deref()) {
-        return true;
-    }
-    if hash_matches(journal.new_binary_sha256.as_deref(), actual.as_deref()) {
-        return false;
-    }
-    if journal.old_binary_sha256.is_some() || journal.new_binary_sha256.is_some() {
-        return false;
-    }
-    if let Some(old) = journal
-        .old_metadata
-        .as_deref()
-        .and_then(|text| serde_json::from_str::<BinaryMetadata>(text).ok())
-    {
-        if metadata_matches_binary(&old, target) {
-            return true;
-        }
-    }
-    journal.new_metadata.sha256.is_none()
-        && journal.old_size.is_some()
-        && fs::metadata(target).map(|metadata| metadata.len()).ok() == journal.old_size
+fn blocking_join_error(err: tokio::task::JoinError) -> BinaryError {
+    BinaryError::Io(io::Error::other(format!("blocking task failed: {err}")))
 }
 
 fn hash_matches(expected: Option<&str>, actual: Option<&str>) -> bool {

@@ -39,7 +39,7 @@ pub(super) fn write_candidate(
 }
 
 pub(super) async fn check_config(binary: &Path, config: &Path) -> Result<(), SupervisorError> {
-    crate::singbox::binary::run_cli_check(binary, config, Duration::from_secs(15))
+    crate::singbox::binary::run_cli_check(binary, config, crate::singbox::binary::CHECK_TIMEOUT)
         .await
         .map_err(SupervisorError::Check)
 }

@@ -162,7 +162,7 @@ impl ClashClient {
             .send()
             .await?;
         ensure_success(&response)?;
-        let value: DelayResponse = response.json().await?;
+        let value: DelayResponse = self.read_json(response).await?;
         value
             .delay
             .ok_or_else(|| ClashError::Invalid("delay missing from response".to_string()))
@@ -176,7 +176,17 @@ impl ClashClient {
             .send()
             .await?;
         ensure_success(&response)?;
-        response.json().await.map_err(ClashError::from)
+        self.read_json(response).await
+    }
+
+    async fn read_json<T: DeserializeOwned>(
+        &self,
+        response: reqwest::Response,
+    ) -> Result<T, ClashError> {
+        let bytes = crate::http_body::read_limited(response, crate::http_body::JSON_BODY_LIMIT)
+            .await
+            .map_err(ClashError::Invalid)?;
+        serde_json::from_slice(&bytes).map_err(|err| ClashError::Invalid(err.to_string()))
     }
 }
 
@@ -237,9 +247,17 @@ where
             }
             Ok(CappedConnections { rows, total })
         }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(CappedConnections::default())
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(CappedConnections::default())
+        }
     }
 
-    deserializer.deserialize_seq(CappedConnectionsVisitor)
+    deserializer.deserialize_any(CappedConnectionsVisitor)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -330,7 +348,9 @@ impl ProxiesResponse {
             .and_then(|proxy| proxy.now.clone());
         let auto = self.proxies.get(tags::AUTO);
         let auto_now = auto.and_then(|proxy| proxy.now.clone());
-        let auto_delay = auto.and_then(ProxyEntry::last_delay);
+        let auto_delay = auto
+            .and_then(ProxyEntry::last_delay)
+            .filter(|delay| *delay > 0);
         let mut node_delays = HashMap::new();
         for (tag, proxy) in &self.proxies {
             if matches!(tag.as_str(), tags::SELECTOR | tags::AUTO | tags::DIRECT) {
@@ -587,6 +607,31 @@ mod tests {
     fn base_url_is_loopback() {
         let client = ClashClient::new(12345, "secret");
         assert_eq!(client.base_url(), "http://127.0.0.1:12345");
+    }
+
+    #[test]
+    fn zero_auto_delay_is_ignored_and_null_connections_are_accepted() {
+        let proxies: ProxiesResponse = serde_json::from_value(serde_json::json!({
+            "proxies": {
+                "selector": { "now": "auto" },
+                "auto": { "now": "n1", "history": [{ "delay": 0 }] },
+                "n1": { "history": [{ "delay": 120 }] }
+            }
+        }))
+        .unwrap();
+        let snapshot = proxies.into_snapshot();
+        assert_eq!(snapshot.selection.auto_delay, None);
+        assert_eq!(snapshot.node_delays.get("n1"), Some(&120));
+
+        let response: ConnectionsResponse = serde_json::from_value(serde_json::json!({
+            "uploadTotal": 1,
+            "downloadTotal": 2,
+            "connections": null
+        }))
+        .unwrap();
+        let snapshot = response.into_snapshot();
+        assert!(snapshot.connections.is_empty());
+        assert_eq!(snapshot.upload_total, 1);
     }
 
     #[test]

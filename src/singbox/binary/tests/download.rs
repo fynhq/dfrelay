@@ -68,6 +68,49 @@ fn mirror_url_does_not_double_slash() {
 }
 
 #[test]
+fn attempts_expand_mirrors_across_available_channels() {
+    let clients = [
+        ChannelClient {
+            channel: DownloadChannel::Direct,
+            client: reqwest::Client::new(),
+        },
+        ChannelClient {
+            channel: DownloadChannel::EnvProxy,
+            client: reqwest::Client::new(),
+        },
+    ];
+    let attempts = download_attempts(
+        &clients,
+        &["https://mirror.example".to_string()],
+        "https://github.com/x/y",
+    );
+    let labels: Vec<&str> = attempts.iter().map(|(kind, _, _)| *kind).collect();
+    assert_eq!(labels, ["direct", "mirror", "env-proxy", "mirror"]);
+    assert!(attempts[1].2.starts_with("https://mirror.example/"));
+}
+
+#[test]
+fn redirects_to_private_or_local_targets_are_rejected() {
+    let locations = [
+        format!("https://{}/x", std::net::Ipv4Addr::LOCALHOST),
+        format!("https://{}/x", std::net::Ipv4Addr::new(10, 0, 0, 1)),
+        format!("https://[{}]/x", std::net::Ipv6Addr::LOCALHOST),
+        "https://localhost/x".to_string(),
+        "http://example.com/x".to_string(),
+    ];
+    for location in locations {
+        assert!(
+            redirect_target("https://github.com/a", &location).is_err(),
+            "{location}"
+        );
+    }
+    assert_eq!(
+        redirect_target("https://github.com/a", "https://objects.example.com/x").unwrap(),
+        "https://objects.example.com/x"
+    );
+}
+
+#[test]
 fn extracts_tar_gz_sing_box() {
     let mut tar_bytes = Vec::new();
     {

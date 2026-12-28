@@ -7,7 +7,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 
@@ -309,28 +309,52 @@ pub async fn stop(proxy: &mut RunningProxy, logger: &Logger) -> StopOutcome {
     }
 }
 
-fn spawn_log_reader<R>(reader: R, logger: Logger) -> JoinHandle<()>
+const MAX_SINGBOX_LOG_LINE_BYTES: usize = 8 * 1024;
+
+fn emit_log_line(line: &[u8], truncated: bool, logger: &Logger) {
+    let mut message = String::from_utf8_lossy(line).into_owned();
+    if truncated {
+        message.push_str(" …");
+    }
+    let (level, message) = crate::logging::parse_singbox_line(&message);
+    if message.is_empty() {
+        return;
+    }
+    logger.singbox(level.unwrap_or(LogLevel::Info), message);
+}
+
+fn spawn_log_reader<R>(mut reader: R, logger: Logger) -> JoinHandle<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(reader).lines();
+        let mut chunk = [0u8; 4096];
+        let mut line = Vec::with_capacity(256);
+        let mut truncated = false;
         loop {
-            match lines.next_line().await {
-                Ok(Some(line)) => {
-                    let (level, message) = crate::logging::parse_singbox_line(&line);
-                    if message.is_empty() {
-                        continue;
-                    }
-                    logger.singbox(level.unwrap_or(LogLevel::Info), message);
-                }
-                Ok(None) => break,
+            let read = match reader.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(read) => read,
                 Err(err) => {
                     logger.singbox(LogLevel::Warn, format!("sing-box log read failed: {err}"));
                     break;
                 }
+            };
+            for &byte in &chunk[..read] {
+                if byte == b'\n' {
+                    emit_log_line(&line, truncated, &logger);
+                    line.clear();
+                    truncated = false;
+                } else if !truncated {
+                    if line.len() < MAX_SINGBOX_LOG_LINE_BYTES {
+                        line.push(byte);
+                    } else {
+                        truncated = true;
+                    }
+                }
             }
         }
+        emit_log_line(&line, truncated, &logger);
     })
 }
 

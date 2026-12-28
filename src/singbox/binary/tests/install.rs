@@ -163,6 +163,7 @@ fn install_journal_finishes_a_replaced_binary_and_archives_the_swap() {
             new_binary_sha256: Some(sha256_hex(b"new")),
             old_size: Some(3),
             new_size: 3,
+            previous_metadata: None,
         })
         .unwrap();
 
@@ -210,6 +211,7 @@ fn install_journal_restores_an_interrupted_swap() {
             new_binary_sha256: Some(sha256_hex(b"new")),
             old_size: Some(3),
             new_size: 3,
+            previous_metadata: None,
         })
         .unwrap();
 
@@ -235,7 +237,7 @@ fn recover_install_removes_stale_asset_files() {
     manager.recover_install();
 
     assert!(!stale.exists());
-    assert!(keep.exists());
+    assert!(!keep.exists());
 }
 
 #[test]
@@ -403,6 +405,7 @@ fn install_journal_uses_binary_digests_when_legacy_metadata_is_stale() {
             new_binary_sha256: Some(sha256_hex(b"new")),
             old_size: Some(3),
             new_size: 3,
+            previous_metadata: None,
         })
         .unwrap();
 
