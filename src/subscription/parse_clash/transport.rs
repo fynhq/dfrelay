@@ -19,13 +19,14 @@ pub(super) fn attach_transport(proxy: &Mapping, network: &str, outbound: &mut Ma
         "ws" => {
             let mut transport = Map::new();
             transport.insert("type".into(), json!("ws"));
+            let mut path = None;
             if let Some(opts) = proxy.get("ws-opts") {
-                if let Some(path) = opts
+                if let Some(value) = opts
                     .as_object()
                     .and_then(|mapping| mapping.get("path"))
                     .and_then(Value::as_str)
                 {
-                    transport.insert("path".into(), json!(path));
+                    path = Some(value.to_string());
                 }
                 if let Some(headers) = opts
                     .as_object()
@@ -43,6 +44,7 @@ pub(super) fn attach_transport(proxy: &Mapping, network: &str, outbound: &mut Ma
                     }
                 }
             }
+            transport.insert("path".into(), json!(path.as_deref().unwrap_or("/")));
             outbound.insert("transport".into(), Value::Object(transport));
         }
         "grpc" => {
@@ -63,7 +65,14 @@ pub(super) fn attach_transport(proxy: &Mapping, network: &str, outbound: &mut Ma
             transport.insert("type".into(), json!("http"));
             if let Some(opts) = proxy.get("h2-opts") {
                 if let Some(host) = opts.as_object().and_then(|mapping| mapping.get("host")) {
-                    transport.insert("host".into(), host.clone());
+                    let hosts = match host {
+                        Value::String(host) => json!([host]),
+                        Value::Array(_) => host.clone(),
+                        _ => Value::Null,
+                    };
+                    if !hosts.is_null() {
+                        transport.insert("host".into(), hosts);
+                    }
                 }
                 if let Some(path) = opts
                     .as_object()
@@ -72,6 +81,9 @@ pub(super) fn attach_transport(proxy: &Mapping, network: &str, outbound: &mut Ma
                 {
                     transport.insert("path".into(), json!(path));
                 }
+            }
+            if !transport.contains_key("path") {
+                transport.insert("path".into(), json!("/"));
             }
             outbound.insert("transport".into(), Value::Object(transport));
         }

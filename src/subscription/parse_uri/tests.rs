@@ -463,3 +463,48 @@ fn socks_uri_with_tls_is_rejected() {
     let err = parse_uri("socks5://user:pass@example.com:1080?tls=true#s", "test").unwrap_err();
     assert!(err.contains("TLS"), "{err}");
 }
+
+#[test]
+fn query_values_keep_plus_characters() {
+    let node = parse_uri(
+        "trojan://secret@example.com:443?type=ws&path=%2Fws%2Ba&sni=example.com#t",
+        "test",
+    )
+    .unwrap();
+    assert_eq!(node.outbound.value()["transport"]["path"], "/ws+a");
+}
+
+#[test]
+fn unbracketed_ipv6_hosts_are_rejected() {
+    for uri in [
+        "ss://YWVzLTEyOC1nY206c2VjcmV0@2001:db8::1",
+        "ss://YWVzLTEyOC1nY206c2VjcmV0@::1",
+    ] {
+        let err = parse_uri(uri, "test").unwrap_err();
+        assert!(err.contains("IPv6"), "{err}");
+    }
+    let node = parse_uri("ss://YWVzLTEyOC1nY206c2VjcmV0@[2001:db8::1]:443#v6", "test").unwrap();
+    assert_eq!(node.server, "2001:db8::1");
+}
+
+#[test]
+fn trojan_and_hysteria2_keep_utls_fingerprint() {
+    let trojan = parse_uri(
+        "trojan://secret@example.com:443?sni=example.com&fp=chrome#t",
+        "test",
+    )
+    .unwrap();
+    assert_eq!(
+        trojan.outbound.value()["tls"]["utls"]["fingerprint"],
+        "chrome"
+    );
+    let hysteria2 = parse_uri(
+        "hysteria2://secret@example.com:443?sni=example.com&fp=firefox#h",
+        "test",
+    )
+    .unwrap();
+    assert_eq!(
+        hysteria2.outbound.value()["tls"]["utls"]["fingerprint"],
+        "firefox"
+    );
+}

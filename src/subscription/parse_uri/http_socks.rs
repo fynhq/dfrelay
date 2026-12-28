@@ -12,6 +12,10 @@ pub(super) fn parse_http(uri: &str, source: &str) -> Result<Node, String> {
         .filter(|s| !s.is_empty());
     let insecure = bool_query(&query, "insecure") || bool_query(&query, "allowInsecure");
     let alpn = split_alpn(query.get("alpn"));
+    let fingerprint = query
+        .get("fp")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty());
     let mut outbound = Map::new();
     outbound.insert("type".into(), json!("http"));
     outbound.insert("server".into(), json!(server));
@@ -26,7 +30,7 @@ pub(super) fn parse_http(uri: &str, source: &str) -> Result<Node, String> {
     if tls {
         outbound.insert(
             "tls".into(),
-            tls_value(true, sni, insecure, &alpn, None, None)?,
+            tls_value(true, sni, insecure, &alpn, fingerprint, None)?,
         );
     }
     let name = fragment_name(&url, &server, port);

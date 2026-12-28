@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::model::Node;
+use super::model::{Node, Outbound};
 use super::outbound::{
     ensure_hysteria2_obfs, ensure_reality_public_key, ensure_reality_short_id,
     ensure_shadowsocks_method, ensure_singbox_transport_type, ensure_tuic_congestion,
@@ -153,6 +153,14 @@ fn outcome_from_parts(nodes: Vec<Node>, unsupported: Vec<(String, String)>) -> P
 }
 
 pub fn detect_and_parse(body: &str, source: &str) -> Result<ParseOutcome, String> {
+    detect_and_parse_inner(body, source, true)
+}
+
+fn detect_and_parse_inner(
+    body: &str,
+    source: &str,
+    allow_base64: bool,
+) -> Result<ParseOutcome, String> {
     let trimmed = body.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return Err("empty subscription body".to_string());
@@ -200,11 +208,24 @@ pub fn detect_and_parse(body: &str, source: &str) -> Result<ParseOutcome, String
         return Err(message);
     }
 
-    if let Some(decoded) = decode_base64_text(trimmed) {
-        if decoded.contains("://") {
-            let (nodes, unsupported) = parse_uri_list(&decoded, source)?;
-            if !nodes.is_empty() || !unsupported.is_empty() {
-                return Ok(outcome_from_parts(nodes, unsupported));
+    if allow_base64 {
+        if let Some(decoded) = decode_base64_text(trimmed) {
+            let decoded_trimmed = decoded.trim_start_matches('\u{feff}').trim();
+            if decoded_trimmed != trimmed
+                && (decoded_trimmed.starts_with('{') || decoded_trimmed.starts_with('['))
+            {
+                if let Some(outcome) = parse_sing_box_body(decoded_trimmed, source)? {
+                    return Ok(outcome);
+                }
+            }
+            if decoded.contains("://") {
+                let (nodes, unsupported) = parse_uri_list(&decoded, source)?;
+                if !nodes.is_empty() || !unsupported.is_empty() {
+                    return Ok(outcome_from_parts(nodes, unsupported));
+                }
+            }
+            if decoded_trimmed != trimmed && looks_like_clash(decoded_trimmed) {
+                return detect_and_parse_inner(decoded_trimmed, source, false);
             }
         }
     }
@@ -223,6 +244,7 @@ fn validate_sing_box_node(
     object: &serde_json::Map<String, Value>,
     kind: &str,
 ) -> Result<(), String> {
+    validate_sing_box_fields(object, kind)?;
     let require = |field: &str| -> Result<&str, String> {
         object
             .get(field)
@@ -306,6 +328,35 @@ fn validate_sing_box_node(
         other => return Err(format!("unsupported protocol: {other}")),
     }
     validate_nested_fields(object, kind)?;
+    Ok(())
+}
+
+/// Rejects outbound fields that can execute helpers or read arbitrary local
+/// files. Sing-box JSON is passed through to the generated config, so the
+/// URI/Clash parser restrictions must hold here as well.
+fn validate_sing_box_fields(
+    object: &serde_json::Map<String, Value>,
+    kind: &str,
+) -> Result<(), String> {
+    for field in ["plugin", "plugin_opts"] {
+        if object.contains_key(field) {
+            return Err(format!("{kind} {field} is not supported"));
+        }
+    }
+    if kind == "ssh" && object.contains_key("private_key_path") {
+        return Err(format!("{kind} private_key_path is not supported"));
+    }
+    if let Some(tls) = object.get("tls").and_then(Value::as_object) {
+        for field in [
+            "certificate_path",
+            "client_certificate_path",
+            "client_key_path",
+        ] {
+            if tls.contains_key(field) {
+                return Err(format!("{kind} tls.{field} is not supported"));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -532,6 +583,53 @@ fn parse_sing_box_outbounds(
         return Ok(None);
     }
     Ok(Some(ParseOutcome { nodes, unsupported }))
+}
+
+/// Re-validates a node loaded from the on-disk cache against the current
+/// parser rules and rebuilds its tag/sanitized fields.
+pub fn revalidate_cached_node(node: &Node) -> Option<Node> {
+    let tag = crate::text::sanitize_owned(node.tag.clone());
+    if tag.is_empty() {
+        return None;
+    }
+    let mut value = node.outbound.value();
+    let (kind, server, port) = {
+        let object = value.as_object_mut()?;
+        let kind = object
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::to_string)?;
+        if kind != node.protocol {
+            return None;
+        }
+        let server = object
+            .get("server")
+            .and_then(Value::as_str)
+            .map(str::to_string)?;
+        let port = object
+            .get("server_port")
+            .and_then(Value::as_u64)
+            .and_then(|port| u16::try_from(port).ok())?;
+        if server != node.server || port != node.port {
+            return None;
+        }
+        validate_sing_box_node(object, &kind).ok()?;
+        object.remove("tag");
+        (kind, server, port)
+    };
+    strip_detour(&mut value);
+    if let Some(object) = value.as_object_mut() {
+        object.insert("tag".to_string(), Value::String(tag.clone()));
+    }
+    Some(Node {
+        tag,
+        name: crate::text::sanitize_owned(node.name.clone()),
+        source: crate::text::sanitize_owned(node.source.clone()),
+        protocol: kind,
+        server,
+        port,
+        outbound: Outbound::from_value(&value),
+    })
 }
 
 fn strip_detour(value: &mut Value) {
@@ -965,5 +1063,47 @@ mod tests {
         assert_eq!(outcome.nodes.len(), 1);
         assert_eq!(outcome.unsupported.len(), 1);
         assert!(outcome.unsupported[0].reason.contains("obfs-password"));
+    }
+
+    #[test]
+    fn sing_box_json_rejects_plugin_and_local_file_fields() {
+        let body = serde_json::json!({
+            "outbounds": [
+                { "type": "shadowsocks", "tag": "plugin", "server": "example.com", "server_port": 443,
+                  "method": "aes-128-gcm", "password": "p", "plugin": "v2ray-plugin" },
+                { "type": "ssh", "tag": "ssh-path", "server": "example.com", "server_port": 22,
+                  "user": "u", "private_key_path": "/etc/passwd" },
+                { "type": "vless", "tag": "tls-path", "server": "example.com", "server_port": 443,
+                  "uuid": "11111111-1111-1111-1111-111111111111",
+                  "tls": { "enabled": true, "certificate_path": "/etc/passwd" } },
+                { "type": "shadowsocks", "tag": "good", "server": "example.com", "server_port": 443,
+                  "method": "aes-128-gcm", "password": "p" }
+            ]
+        })
+        .to_string();
+        let outcome = detect_and_parse(&body, "test").unwrap();
+        assert_eq!(outcome.nodes.len(), 1);
+        assert_eq!(outcome.nodes[0].name, "good");
+        assert_eq!(outcome.unsupported.len(), 3);
+        assert!(outcome.unsupported[0].reason.contains("plugin"));
+        assert!(outcome.unsupported[1].reason.contains("private_key_path"));
+        assert!(outcome.unsupported[2].reason.contains("certificate_path"));
+    }
+
+    #[test]
+    fn detects_base64_wrapped_clash_yaml_and_sing_box_json() {
+        let yaml = "proxies:\n  - name: a\n    type: ss\n    server: example.com\n    port: 443\n    cipher: aes-128-gcm\n    password: p\n";
+        let outcome = detect_and_parse(&STANDARD.encode(yaml), "test").unwrap();
+        assert_eq!(outcome.nodes.len(), 1);
+
+        let json = serde_json::json!({
+            "outbounds": [{
+                "type": "shadowsocks", "tag": "a", "server": "example.com",
+                "server_port": 443, "method": "aes-128-gcm", "password": "p"
+            }]
+        })
+        .to_string();
+        let outcome = detect_and_parse(&STANDARD.encode(json), "test").unwrap();
+        assert_eq!(outcome.nodes.len(), 1);
     }
 }

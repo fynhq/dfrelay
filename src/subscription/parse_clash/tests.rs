@@ -507,3 +507,59 @@ proxies:
     assert_eq!(unsupported.len(), 1);
     assert!(unsupported[0].1.contains("TLS"), "{:?}", unsupported);
 }
+
+#[test]
+fn clash_numeric_credentials_are_preserved() {
+    let yaml = r#"
+proxies:
+  - name: s
+    type: socks5
+    server: example.com
+    port: 1080
+    username: 42
+    password: 123456
+  - name: ss
+    type: ss
+    server: example.com
+    port: 443
+    cipher: aes-128-gcm
+    password: 123456
+"#;
+    let (nodes, unsupported) = parse_clash(yaml, "test").unwrap();
+    assert!(unsupported.is_empty(), "{unsupported:?}");
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(nodes[0].outbound.value()["username"], "42");
+    assert_eq!(nodes[0].outbound.value()["password"], "123456");
+    assert_eq!(nodes[1].outbound.value()["password"], "123456");
+}
+
+#[test]
+fn clash_transports_fill_defaults_like_uri_parsing() {
+    let yaml = r#"
+proxies:
+  - name: ws
+    type: vmess
+    server: example.com
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    cipher: auto
+    network: ws
+  - name: h2
+    type: vless
+    server: example.com
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    network: h2
+    tls: true
+    h2-opts:
+      host: cdn.example.com
+"#;
+    let (nodes, unsupported) = parse_clash(yaml, "test").unwrap();
+    assert!(unsupported.is_empty(), "{unsupported:?}");
+    assert_eq!(nodes[0].outbound.value()["transport"]["path"], "/");
+    assert_eq!(
+        nodes[1].outbound.value()["transport"]["host"],
+        json!(["cdn.example.com"])
+    );
+    assert_eq!(nodes[1].outbound.value()["transport"]["path"], "/");
+}

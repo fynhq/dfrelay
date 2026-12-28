@@ -94,8 +94,12 @@ impl FetchError {
     }
 }
 
-fn redirect_scheme_allowed(initial_https: bool, scheme: &str) -> bool {
-    scheme == "https" || (scheme == "http" && !initial_https)
+fn redirect_scheme_allowed(current_scheme: &str, next_scheme: &str) -> bool {
+    match next_scheme {
+        "https" => true,
+        "http" => current_scheme == "http",
+        _ => false,
+    }
 }
 
 pub async fn fetch_subscription(
@@ -134,22 +138,17 @@ async fn fetch_attempt(
         return Err(FetchError::InvalidUrl);
     }
     let mut current = url::Url::parse(url).map_err(|_| FetchError::InvalidUrl)?;
-    let initial_https = current.scheme() == "https";
     let deadline = tokio::time::Instant::now() + options.timeout;
 
     // SECURITY: resolve once and pin IPs; validate every redirect hop against private ranges (SSRF/DNS rebinding).
-    // Through the local proxy the proxy resolves names, so no local lookup is made.
+    // Through the local proxy the proxy resolves names, so only literal IP targets can be checked locally.
     for hop in 0..=MAX_REDIRECTS {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             return Err(FetchError::Timeout);
         }
-        if !redirect_scheme_allowed(initial_https, current.scheme()) {
-            return if initial_https && current.scheme() == "http" {
-                Err(FetchError::InsecureRedirect)
-            } else {
-                Err(FetchError::InvalidUrl)
-            };
+        if !matches!(current.scheme(), "http" | "https") {
+            return Err(FetchError::InvalidUrl);
         }
         let host = current.host().ok_or(FetchError::InvalidUrl)?;
         let port = current
@@ -166,7 +165,7 @@ async fn fetch_attempt(
                 }
             }
         };
-        if hop > 0 && !via_proxy && addrs.iter().any(|addr| is_blocked_target(&addr.ip())) {
+        if hop > 0 && addrs.iter().any(|addr| is_blocked_target(&addr.ip())) {
             return Err(FetchError::BlockedRedirect);
         }
         let response = fetch_hop(&current, options, host, &addrs, via_proxy, remaining).await?;
@@ -187,6 +186,13 @@ async fn fetch_attempt(
             let target = current
                 .join(location.to_str().map_err(|_| FetchError::InvalidUrl)?)
                 .map_err(|_| FetchError::InvalidUrl)?;
+            if !redirect_scheme_allowed(current.scheme(), target.scheme()) {
+                return if target.scheme() == "http" && current.scheme() == "https" {
+                    Err(FetchError::InsecureRedirect)
+                } else {
+                    Err(FetchError::InvalidUrl)
+                };
+            }
             current = target;
             continue;
         }
@@ -364,7 +370,7 @@ async fn read_body(
     Ok(text)
 }
 
-fn is_blocked_target(ip: &IpAddr) -> bool {
+pub(crate) fn is_blocked_target(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let octets = v4.octets();
@@ -733,10 +739,11 @@ mod tests {
 
     #[test]
     fn rejects_https_to_http_downgrade() {
-        assert!(redirect_scheme_allowed(true, "https"));
-        assert!(!redirect_scheme_allowed(true, "http"));
-        assert!(redirect_scheme_allowed(false, "http"));
-        assert!(redirect_scheme_allowed(false, "https"));
+        assert!(redirect_scheme_allowed("https", "https"));
+        assert!(!redirect_scheme_allowed("https", "http"));
+        assert!(redirect_scheme_allowed("http", "https"));
+        assert!(redirect_scheme_allowed("http", "http"));
+        assert!(!redirect_scheme_allowed("http", "ftp"));
     }
 
     #[test]

@@ -75,10 +75,15 @@ pub fn load(path: &Path, configs: &[SubscriptionConfig]) -> Vec<SubscriptionRunt
                 .iter()
                 .position(|item| item.id == config.id && item.url_hash == hash)?;
             let cached = remaining.swap_remove(index);
-            if cached.nodes.is_empty() {
+            let nodes: Vec<Node> = cached
+                .nodes
+                .into_iter()
+                .filter_map(|node| super::detect::revalidate_cached_node(&node))
+                .collect();
+            if nodes.is_empty() {
                 return None;
             }
-            let mut nodes = cached.nodes;
+            let mut nodes = nodes;
             super::rename_source(&mut nodes, &config.name);
             Some(SubscriptionRuntime {
                 config: config.clone(),
@@ -287,5 +292,31 @@ mod tests {
         let loaded = load(&path, &[current]);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].nodes[0].source, "new");
+    }
+
+    #[test]
+    fn load_revalidates_cached_outbound_fields_and_sanitizes_names() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("cache.json");
+        let config = config("one", "https://example.com/sub");
+        save(&path, &[runtime(config.clone())]).unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        value["subscriptions"][0]["nodes"][0]["name"] = json!("bad\u{0007}name");
+        value["subscriptions"][0]["nodes"][0]["outbound"]["plugin"] = json!("v2ray-plugin");
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(load(&path, std::slice::from_ref(&config)).is_empty());
+
+        let mut value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        value["subscriptions"][0]["nodes"][0]["outbound"]
+            .as_object_mut()
+            .unwrap()
+            .remove("plugin");
+        value["subscriptions"][0]["nodes"][0]["name"] = json!("bad\u{0007}name");
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let loaded = load(&path, &[config]);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].nodes[0].name, "badname");
     }
 }

@@ -34,6 +34,10 @@ pub(super) fn parse_trojan(uri: &str, source: &str) -> Result<Node, String> {
         .filter(|s| !s.is_empty());
     let insecure = bool_query(&query, "allowInsecure");
     let alpn = split_alpn(query.get("alpn"));
+    let fingerprint = query
+        .get("fp")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty());
 
     let mut outbound = Map::new();
     outbound.insert("type".into(), json!("trojan"));
@@ -45,7 +49,7 @@ pub(super) fn parse_trojan(uri: &str, source: &str) -> Result<Node, String> {
     }
     outbound.insert(
         "tls".into(),
-        tls_value(true, sni.or(host), insecure, &alpn, None, None)?,
+        tls_value(true, sni.or(host), insecure, &alpn, fingerprint, None)?,
     );
 
     let name = fragment_name(&url, &server, port);

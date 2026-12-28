@@ -1,11 +1,20 @@
 use super::*;
 
 pub(super) fn add_auth(proxy: &Mapping, outbound: &mut Map<String, Value>) {
-    if let Some(username) = yaml_str(proxy, "username") {
+    if let Some(username) = yaml_scalar_str(proxy, "username") {
         outbound.insert("username".into(), json!(username));
     }
-    if let Some(password) = yaml_str(proxy, "password") {
+    if let Some(password) = yaml_scalar_str(proxy, "password") {
         outbound.insert("password".into(), json!(password));
+    }
+}
+
+pub(super) fn yaml_scalar_str(map: &Mapping, key: &str) -> Option<String> {
+    match map.get(key)? {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(flag) => Some(flag.to_string()),
+        _ => None,
     }
 }
 

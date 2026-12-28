@@ -44,7 +44,7 @@ pub(super) fn parse_proxy(proxy: &Mapping, source: &str) -> Result<Node, String>
             }
             let cipher = yaml_str(proxy, "cipher").ok_or("ss missing cipher")?;
             ensure_shadowsocks_method(cipher)?;
-            let password = yaml_str(proxy, "password").ok_or("ss missing password")?;
+            let password = yaml_scalar_str(proxy, "password").ok_or("ss missing password")?;
             if cipher.is_empty() || password.is_empty() {
                 return Err("ss cipher or password is empty".to_string());
             }

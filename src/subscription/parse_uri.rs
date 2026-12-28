@@ -123,7 +123,13 @@ fn parse_host_port(input: &str) -> Result<(String, u16), String> {
         }
         return Ok((host.to_string(), port));
     }
+    if input.matches(':').count() != 1 {
+        return Err("unbracketed IPv6 host".to_string());
+    }
     let (host, port) = input.rsplit_once(':').ok_or("missing port")?;
+    if host.is_empty() {
+        return Err("missing host".to_string());
+    }
     let port = port
         .parse::<u16>()
         .map_err(|_| "invalid port".to_string())?;
@@ -185,7 +191,15 @@ fn fragment_name(url: &Url, server: &str, port: u16) -> String {
 }
 
 fn query_map(url: &Url) -> HashMap<String, String> {
-    url.query_pairs().into_owned().collect()
+    let mut map = HashMap::new();
+    for pair in url.query().unwrap_or("").split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(decode_percent(key), decode_percent(value));
+    }
+    map
 }
 
 fn bool_query(query: &HashMap<String, String>, key: &str) -> bool {
