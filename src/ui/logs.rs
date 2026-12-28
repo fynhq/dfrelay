@@ -57,7 +57,7 @@ pub(super) fn render_logs(
     frame.render_stateful_widget(
         List::new(lines)
             .block(block)
-            .highlight_style(Style::default().fg(Color::Black).bg(Color::Cyan)),
+            .highlight_style(selected_style()),
         area,
         &mut state,
     );

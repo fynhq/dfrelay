@@ -21,7 +21,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::{Frame, Terminal};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::UnixStream;
 use tokio::signal::unix::{signal, Signal, SignalKind};
@@ -88,7 +88,7 @@ pub async fn run(socket: PathBuf, lang: Lang) -> anyhow::Result<()> {
         let backend = CrosstermBackend::new(out);
         let mut terminal = Terminal::new(backend)?;
         let palette = Palette::auto();
-        let mut reader = BufReader::new(read_half).lines();
+        let mut reader = BufReader::new(read_half);
         let (in_tx, mut in_rx) = mpsc::unbounded_channel();
         let input_stop = Arc::new(AtomicBool::new(false));
         spawn_input(in_tx, input_stop.clone());
@@ -165,7 +165,7 @@ pub async fn run(socket: PathBuf, lang: Lang) -> anyhow::Result<()> {
                 needs_draw = false;
             }
             tokio::select! {
-                line = reader.next_line() => {
+                line = crate::ipc::next_line_limited(&mut reader, crate::ipc::MAX_VIEW_LINE_BYTES) => {
                     match line {
                         Ok(Some(line)) => match serde_json::from_str::<ServerMsg>(&line) {
                             Ok(ServerMsg::View(frame)) => {
@@ -351,10 +351,9 @@ fn spawn_input(tx: mpsc::UnboundedSender<InputEvent>, stop: Arc<AtomicBool>) {
 
 async fn write_out(mut write: OwnedWriteHalf, mut rx: UnboundedReceiver<ClientMsg>) {
     while let Some(message) = rx.recv().await {
-        let Ok(mut line) = serde_json::to_vec(&message) else {
+        let Ok(line) = crate::ipc::encode_line(&message) else {
             continue;
         };
-        line.push(b'\n');
         if write.write_all(&line).await.is_err() {
             break;
         }

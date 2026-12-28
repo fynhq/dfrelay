@@ -154,27 +154,32 @@ impl App {
         });
     }
 
+    fn finish_install_success(&mut self, metadata: &BinaryMetadata) {
+        self.apply_binary_metadata(metadata);
+        self.notify(format!(
+            "{} {}",
+            self.text().msg_binary_installed,
+            metadata.version
+        ));
+        self.close_overlay();
+        self.switch_page(Page::Dashboard);
+        self.auto_restart_after_change();
+    }
+
+    fn finish_install_error(&mut self, err: String) {
+        self.binary_state.setup.message = Some(format!("{}: {err}", self.text().setup_failed));
+        self.ui_state.last_error = Some(err);
+    }
+
     pub(super) fn handle_download_done(&mut self, result: Result<BinaryMetadata, String>) {
         self.binary_state.setup.downloading = false;
         match result {
             Ok(metadata) => {
                 self.binary_state.latest_binary_version = Some(metadata.version.clone());
                 self.binary_state.last_update_check = Some(Instant::now());
-                self.apply_binary_metadata(&metadata);
-                self.notify(format!(
-                    "{} {}",
-                    self.text().msg_binary_installed,
-                    metadata.version
-                ));
-                self.close_overlay();
-                self.switch_page(Page::Dashboard);
-                self.auto_restart_after_change();
+                self.finish_install_success(&metadata);
             }
-            Err(err) => {
-                self.binary_state.setup.message =
-                    Some(format!("{}: {err}", self.text().setup_failed));
-                self.ui_state.last_error = Some(err);
-            }
+            Err(err) => self.finish_install_error(err),
         }
     }
 
@@ -185,22 +190,10 @@ impl App {
                 self.binary_state.latest_binary_version = None;
                 self.binary_state.last_update_check = None;
                 self.binary_state.setup.pending_install = None;
-                self.apply_binary_metadata(&metadata);
-                self.notify(format!(
-                    "{} {}",
-                    self.text().msg_binary_installed,
-                    metadata.version
-                ));
-                self.close_overlay();
-                self.switch_page(Page::Dashboard);
                 self.maybe_check_binary_update();
-                self.auto_restart_after_change();
+                self.finish_install_success(&metadata);
             }
-            Err(err) => {
-                self.binary_state.setup.message =
-                    Some(format!("{}: {err}", self.text().setup_failed));
-                self.ui_state.last_error = Some(err);
-            }
+            Err(err) => self.finish_install_error(err),
         }
     }
 

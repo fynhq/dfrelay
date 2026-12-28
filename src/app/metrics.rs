@@ -232,7 +232,7 @@ impl App {
                             epoch,
                             tag: tag.clone(),
                             delay: Some(delay),
-                            failed: false,
+                            failed,
                             clear_testing: true,
                         })
                         .await;

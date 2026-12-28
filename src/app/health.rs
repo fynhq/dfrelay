@@ -235,12 +235,10 @@ impl App {
 
     pub(super) fn reset_health_state(&mut self) {
         self.invalidate_health_tasks();
-        self.health.last_probe = None;
         self.health.last_activity = None;
         self.health.connection_ids.clear();
         self.health.last_connections_at = None;
         self.health.last_proxies_at = None;
-        self.health.recovery_refresh_pending = false;
         self.metrics_state.idle_since = None;
         self.health.last_logged_selection = None;
         self.health.pending_switch_reason = None;
@@ -693,6 +691,16 @@ impl App {
         }
     }
 
+    fn record_recovered_trigger(&mut self, tag: &str, delay: u64) {
+        self.health.quality.record_success(tag, delay);
+        self.metrics_state
+            .node_delays
+            .insert(tag.to_string(), delay);
+        self.reset_health_failures();
+        self.clear_health_error();
+        self.sort_nodes_if_visible();
+    }
+
     pub(super) fn handle_recovery_probe(
         &mut self,
         attempt: u64,
@@ -748,13 +756,7 @@ impl App {
         if let Some(delay) = data.trigger_recovered {
             self.health.recovery_attempt = None;
             self.stats.recovery_aborted = self.stats.recovery_aborted.saturating_add(1);
-            self.health.quality.record_success(&trigger, delay);
-            self.metrics_state
-                .node_delays
-                .insert(trigger.clone(), delay);
-            self.reset_health_failures();
-            self.clear_health_error();
-            self.sort_nodes_if_visible();
+            self.record_recovered_trigger(&trigger, delay);
             self.logger.app(
                 LogLevel::Info,
                 format!("health failover: {trigger} recovered during recovery probes ({delay} ms)"),
@@ -989,18 +991,20 @@ impl App {
                     RecoveryPhase::AwaitingConfirm {
                         target: current_target,
                         selection_generation: current_generation,
+                        proposed_at,
                         deadline,
                         ..
                     } if *current_target == target
                         && *current_generation == selection_generation =>
                     {
-                        *deadline
+                        (*deadline, *proposed_at)
                     }
                     _ => return,
                 }
             }
             _ => return,
         };
+        let (deadline, proposed_at) = deadline;
         if Instant::now() > deadline {
             return;
         }
@@ -1020,20 +1024,19 @@ impl App {
         let HealthOutcome::Healthy(delay) = outcome else {
             return;
         };
-        let same_auto_node = matches!(&target, RecoveryTarget::Auto)
+        let proxies_fresh = self
+            .health
+            .last_proxies_at
+            .is_some_and(|sampled_at| sampled_at >= proposed_at);
+        let same_auto_node = proxies_fresh
+            && matches!(&target, RecoveryTarget::Auto)
             && self.metrics_state.metrics.selection.selected.as_deref() == Some(tags::AUTO)
             && self.metrics_state.metrics.selection.auto_now.as_deref() == Some(trigger.as_str());
         self.health.recovery_task = None;
         if same_auto_node {
             self.health.recovery_attempt = None;
             self.stats.recovery_aborted = self.stats.recovery_aborted.saturating_add(1);
-            self.health.quality.record_success(&trigger, delay);
-            self.metrics_state
-                .node_delays
-                .insert(trigger.clone(), delay);
-            self.reset_health_failures();
-            self.clear_health_error();
-            self.sort_nodes_if_visible();
+            self.record_recovered_trigger(&trigger, delay);
             self.logger.app(
                 LogLevel::Info,
                 format!(
@@ -1042,7 +1045,17 @@ impl App {
             );
             return;
         }
-        if let Some(tag) = self.health_target() {
+        let confirmed_tag = match &target {
+            RecoveryTarget::Node(tag) => Some(tag.clone()),
+            RecoveryTarget::Auto => {
+                if proxies_fresh {
+                    self.health_target()
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(tag) = confirmed_tag {
             self.health.quality.record_success(&tag, delay);
             self.metrics_state.node_delays.insert(tag, delay);
         }
@@ -1143,6 +1156,7 @@ impl App {
         self.health.failure_tag = None;
         self.health.no_node_level = 0;
         self.health.pause_until = None;
+        self.health.switch_budget_paused = false;
         self.clear_health_error();
         self.record_auto_switch();
         self.logger.app(

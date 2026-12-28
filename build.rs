@@ -153,7 +153,7 @@ fn parse_locale(path: &Path) -> BTreeMap<String, String> {
                 path.display()
             );
         }
-        if value.is_empty() {
+        if value.trim().is_empty() {
             panic!(
                 "i18n: {}:{line_number}: empty value for `{key}`",
                 path.display()
@@ -234,15 +234,20 @@ fn parse_text_fields(source: &str) -> Result<BTreeSet<String>, String> {
     let end = rest.find("\n}").ok_or("Text struct end not found")?;
     let mut fields = BTreeSet::new();
     for line in rest[..end].lines() {
-        let line = line.trim();
+        let line = line.split("//").next().unwrap_or("").trim();
+        if line.is_empty() || line.starts_with('[') {
+            continue;
+        }
         let line = line
             .strip_prefix("pub(crate) ")
+            .or_else(|| line.strip_prefix("pub(super) "))
             .or_else(|| line.strip_prefix("pub "))
             .unwrap_or(line);
         let Some((name, ty)) = line.split_once(':') else {
             continue;
         };
-        if ty.trim() != "&'static str," {
+        let ty = ty.trim();
+        if ty != "&'static str," && ty != "&'static str" {
             continue;
         }
         let name = name.trim();
@@ -258,9 +263,15 @@ fn parse_text_fields(source: &str) -> Result<BTreeSet<String>, String> {
 }
 
 fn has_cjk(value: &str) -> bool {
-    value
-        .chars()
-        .any(|c| matches!(c, '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'))
+    value.chars().any(|c| {
+        matches!(
+            c,
+            '\u{3000}'..='\u{303f}'
+                | '\u{4e00}'..='\u{9fff}'
+                | '\u{f900}'..='\u{faff}'
+                | '\u{ff00}'..='\u{ffef}'
+        )
+    })
 }
 
 fn render_i18n(locales: &[(&str, BTreeMap<String, String>)]) -> String {

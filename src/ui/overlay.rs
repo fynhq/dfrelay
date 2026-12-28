@@ -215,7 +215,7 @@ pub(super) fn render_language_picker(
     let text = view.text();
     let width = popup_width(area, 12, 32, 48);
     let inner_width = width.saturating_sub(4) as usize;
-    let selected_style = Style::default().fg(Color::Black).bg(Color::Cyan);
+    let selected_style = selected_style();
     let current_style = active_label_style();
     let mut lines = Vec::new();
     for (index, lang) in Lang::ALL.iter().enumerate() {

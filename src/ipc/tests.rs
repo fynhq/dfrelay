@@ -319,10 +319,7 @@ async fn viewer_hello_forwards_keys_and_copy() {
     }
 
     send(&mut write, &ClientMsg::Shutdown).await.unwrap();
-    match next_event(&mut events).await {
-        AppEvent::ShutdownRequest { client_id } => assert_eq!(client_id, id),
-        _ => panic!("expected ShutdownRequest"),
-    }
+    // Control requests from a viewer are ignored; a control client must send them.
 
     drop(write);
     drop(lines);

@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 #[cfg(unix)]
 use std::os::unix::fs::FileTypeExt;
 
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
 
@@ -59,40 +59,6 @@ pub fn spawn_listener(
             }
         }
     });
-}
-
-async fn next_line_limited<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
-    max: usize,
-) -> io::Result<Option<String>> {
-    let mut bytes = Vec::new();
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            if bytes.is_empty() {
-                return Ok(None);
-            }
-            return String::from_utf8(bytes)
-                .map(Some)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8"));
-        }
-        if let Some(position) = available.iter().position(|byte| *byte == b'\n') {
-            if bytes.len() + position > max {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
-            }
-            bytes.extend_from_slice(&available[..position]);
-            reader.consume(position + 1);
-            return String::from_utf8(bytes)
-                .map(Some)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8"));
-        }
-        if bytes.len() + available.len() > max {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
-        }
-        let length = available.len();
-        bytes.extend_from_slice(available);
-        reader.consume(length);
-    }
 }
 
 async fn handle_client(
@@ -239,17 +205,17 @@ async fn handle_client(
                     .send(AppEvent::LogDetailViewport(max_scroll as usize))
                     .await;
             }
-            ClientMsg::StartProxy => {
+            ClientMsg::StartProxy if !viewer => {
                 let _ = events_tx
                     .send(AppEvent::StartProxyRequest { client_id: id })
                     .await;
             }
-            ClientMsg::Status => {
+            ClientMsg::Status if !viewer => {
                 let _ = events_tx
                     .send(AppEvent::StatusRequest { client_id: id })
                     .await;
             }
-            ClientMsg::Shutdown => {
+            ClientMsg::Shutdown if !viewer => {
                 let _ = events_tx
                     .send(AppEvent::ShutdownRequest { client_id: id })
                     .await;
@@ -271,7 +237,7 @@ pub(super) async fn write_client(
         let encoded = tokio::select! {
             biased;
             message = control.recv() => match message {
-                Some(message) => serde_json::to_vec(&message),
+                Some(message) => encode_line(&message),
                 None => break,
             },
             changed = view.changed() => {
@@ -282,13 +248,12 @@ pub(super) async fn write_client(
                 let Some(frame) = frame.as_ref() else {
                     continue;
                 };
-                serde_json::to_vec(&ServerMsgRef::View(frame.as_ref()))
+                encode_line(&ServerMsgRef::View(frame.as_ref()))
             }
         };
-        let Ok(mut line) = encoded else {
+        let Ok(line) = encoded else {
             continue;
         };
-        line.push(b'\n');
         // A viewer that stops reading must not hold the only viewer slot forever.
         match tokio::time::timeout(WRITE_TIMEOUT, write.write_all(&line)).await {
             Ok(Ok(())) => {}
@@ -408,12 +373,11 @@ fn set_socket_permissions(path: &Path) -> io::Result<()> {
 }
 
 async fn reject_incompatible(mut write: OwnedWriteHalf, got: u32) {
-    let Ok(mut line) = serde_json::to_vec(&ServerMsg::Incompatible {
+    let Ok(line) = encode_line(&ServerMsg::Incompatible {
         expected: PROTOCOL_VERSION,
         got,
     }) else {
         return;
     };
-    line.push(b'\n');
     let _ = write.write_all(&line).await;
 }

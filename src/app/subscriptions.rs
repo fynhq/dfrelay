@@ -285,6 +285,13 @@ impl App {
         if Instant::now() < suspect.retry_at || self.subscription_state.refreshing_subscriptions {
             return;
         }
+        if self
+            .subscription_state
+            .subscription_refresh_retry_at
+            .is_some_and(|at| at > Instant::now())
+        {
+            return;
+        }
         self.logger.app(
             LogLevel::Info,
             format!(
@@ -490,11 +497,7 @@ impl App {
         // A restart that is already in flight (including the Stopping/Starting
         // phases, where the proxy is briefly absent) owns the pending apply;
         // clearing it here would reset the max-defer clock and log noise.
-        if self.proxy_runtime.restart_phase.in_progress()
-            || self.binary_state.setup.downloading
-            || self.binary_state.setup.rollback_in_flight
-            || self.binary_state.setup.installing
-        {
+        if self.proxy_runtime.restart_phase.in_progress() || self.setup_busy() {
             return;
         }
         if self.proxy_runtime.proxy.is_none() || self.proxy_runtime.status != ProxyStatus::Running {

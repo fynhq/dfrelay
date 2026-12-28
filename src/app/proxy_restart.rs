@@ -136,7 +136,7 @@ impl App {
                     {
                         self.begin_restart_at(revalidations.saturating_add(1), force);
                     } else {
-                        let _ = self.start_proxy();
+                        let _ = self.start_proxy_quiet();
                     }
                     return;
                 }

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{mpsc, watch};
 
@@ -19,6 +19,7 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_LINE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_VIEW_LINE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_PASTE_BYTES: usize = 64 * 1024;
 const MAX_INBOUND_MESSAGES_PER_SECOND: usize = 120;
 const MAX_TOTAL_INBOUND_MESSAGES_PER_SECOND: usize = 240;
@@ -239,10 +240,49 @@ impl ClientTx {
 }
 
 async fn send(write: &mut OwnedWriteHalf, message: &ClientMsg) -> io::Result<()> {
-    let mut line = serde_json::to_vec(message)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    line.push(b'\n');
+    let line =
+        encode_line(message).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     write.write_all(&line).await
+}
+
+pub(crate) fn encode_line<T: Serialize>(message: &T) -> serde_json::Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(message)?;
+    line.push(b'\n');
+    Ok(line)
+}
+
+pub(crate) async fn next_line_limited<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+) -> io::Result<Option<String>> {
+    let mut bytes = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            return String::from_utf8(bytes)
+                .map(Some)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8"));
+        }
+        if let Some(position) = available.iter().position(|byte| *byte == b'\n') {
+            if bytes.len() + position > max {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
+            }
+            bytes.extend_from_slice(&available[..position]);
+            reader.consume(position + 1);
+            return String::from_utf8(bytes)
+                .map(Some)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8"));
+        }
+        if bytes.len() + available.len() > max {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
+        }
+        let length = available.len();
+        bytes.extend_from_slice(available);
+        reader.consume(length);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -159,7 +159,7 @@ pub(super) fn setup_content_lines(
     if view.setup.candidates.is_empty() {
         lines.push(Line::from(text.setup_no_candidates));
     } else {
-        let selected_style = Style::default().fg(Color::Black).bg(Color::Cyan);
+        let selected_style = selected_style();
         for (index, candidate) in view.setup.candidates.iter().enumerate() {
             let is_selected = index == selected;
             let suffix = if candidate.has_checksum {

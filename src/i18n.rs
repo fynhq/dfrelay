@@ -218,6 +218,7 @@ pub struct Text {
     pub(crate) settings_read_only: &'static str,
     pub(crate) settings_copied: &'static str,
     pub(crate) settings_invalid_username: &'static str,
+    pub(crate) settings_invalid_auth: &'static str,
     pub(crate) settings_saved: &'static str,
 
     pub(crate) help_title: &'static str,
@@ -261,6 +262,7 @@ pub struct Text {
     pub(crate) msg_subscriptions_refreshed: &'static str,
     pub(crate) msg_subscriptions_partial: &'static str,
     pub(crate) msg_subscriptions_failed: &'static str,
+    pub(crate) msg_random_failed: &'static str,
     pub(crate) msg_node_selected: &'static str,
     pub(crate) msg_node_delay: &'static str,
     pub(crate) msg_auto_enabled: &'static str,

@@ -91,7 +91,8 @@ impl App {
         }
     }
 
-    pub(super) fn save_config_changes(&mut self, config: Config) -> Result<(), String> {
+    pub(super) fn save_config_changes(&mut self, mut config: Config) -> Result<(), String> {
+        config.validate();
         let subscriptions_changed = self.config.subscriptions != config.subscriptions;
         config
             .save(&self.paths.config_file)

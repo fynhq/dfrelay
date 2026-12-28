@@ -44,7 +44,7 @@ pub(super) fn render_settings(
     state.select(Some(view.selected.min(item_count.saturating_sub(1))));
     let list = List::new(items)
         .block(block)
-        .highlight_style(Style::default().fg(Color::Black).bg(Color::Cyan));
+        .highlight_style(selected_style());
     frame.render_stateful_widget(list, area, &mut state);
 }
 

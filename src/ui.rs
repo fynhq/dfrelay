@@ -162,25 +162,21 @@ fn render_header(
     } else {
         String::new()
     };
-    let suffix = format!(
-        "   {}: ↓ {} ↑ {}{api_suffix}",
+    let network_suffix = format!(
+        "   {}: ↓ {} ↑ {}",
         text.network,
         format_rate(view.down_speed),
         format_rate(view.up_speed)
     );
     let available = (area.width as usize).saturating_sub(4);
-    let fixed = UnicodeWidthStr::width(prefix.as_str())
-        + UnicodeWidthStr::width(middle.as_str())
-        + UnicodeWidthStr::width(suffix.as_str());
-    let budget = available.saturating_sub(fixed);
-    let summary = if budget > 0 {
-        format!(
-            "{prefix}{}{middle}{suffix}",
-            truncate_to_width(current, budget)
-        )
-    } else {
-        format!("{prefix}{suffix}")
-    };
+    let summary = header_summary(
+        &prefix,
+        current,
+        &middle,
+        &network_suffix,
+        &api_suffix,
+        available,
+    );
 
     let left_width = UnicodeWidthStr::width(status_prefix.as_str())
         + UnicodeWidthStr::width(status_text.as_str());
@@ -211,6 +207,41 @@ fn render_header(
     frame.render_widget(paragraph, area);
 }
 
+fn header_summary(
+    prefix: &str,
+    current: &str,
+    middle: &str,
+    network_suffix: &str,
+    api_suffix: &str,
+    available: usize,
+) -> String {
+    let prefix_width = UnicodeWidthStr::width(prefix);
+    let full_tail = format!("{middle}{network_suffix}{api_suffix}");
+    let fixed = prefix_width + UnicodeWidthStr::width(full_tail.as_str());
+    if fixed <= available {
+        return format!(
+            "{prefix}{}{full_tail}",
+            truncate_to_width(current, available - fixed)
+        );
+    }
+    let tail = format!("{network_suffix}{api_suffix}");
+    let fixed = prefix_width + UnicodeWidthStr::width(tail.as_str());
+    if fixed <= available {
+        return format!(
+            "{prefix}{}{tail}",
+            truncate_to_width(current, available - fixed)
+        );
+    }
+    let fixed = prefix_width + UnicodeWidthStr::width(network_suffix);
+    if fixed <= available {
+        return format!(
+            "{prefix}{}{network_suffix}",
+            truncate_to_width(current, available - fixed)
+        );
+    }
+    truncate_to_width(&format!("{prefix}{current}"), available)
+}
+
 fn render_tabs(frame: &mut Frame, view: &View, area: ratatui::layout::Rect) {
     let titles: Vec<&str> = MAIN_PAGES
         .iter()
@@ -221,15 +252,55 @@ fn render_tabs(frame: &mut Frame, view: &View, area: ratatui::layout::Rect) {
         width: area.width.saturating_sub(1),
         ..area
     };
-    let tabs = Tabs::new(titles)
-        .select(view.tab_page.main_index())
-        .highlight_style(
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )
-        .padding(" ", " ")
-        .divider("|");
+    let titles_width: usize = titles
+        .iter()
+        .map(|title| UnicodeWidthStr::width(*title))
+        .sum();
+    let available = usize::from(tabs_area.width);
+    let expanded = titles_width + titles.len() * 2 + titles.len().saturating_sub(1);
+    let tab_lines: Vec<Line<'static>>;
+    let compact: bool;
+    if expanded <= available {
+        tab_lines = titles.iter().map(|title| Line::from(*title)).collect();
+        compact = false;
+    } else {
+        compact = true;
+        let compact_width = titles_width + titles.len().saturating_sub(1);
+        if compact_width <= available {
+            tab_lines = titles.iter().map(|title| Line::from(*title)).collect();
+        } else {
+            let per_tab = available
+                .saturating_sub(titles.len().saturating_sub(1))
+                .checked_div(titles.len())
+                .unwrap_or(0)
+                .max(1);
+            tab_lines = titles
+                .iter()
+                .map(|title| Line::from(truncate_to_width(title, per_tab)))
+                .collect();
+        }
+    }
+    let tabs = if compact {
+        Tabs::new(tab_lines)
+            .select(view.tab_page.main_index())
+            .highlight_style(
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .padding("", "")
+            .divider(" ")
+    } else {
+        Tabs::new(tab_lines)
+            .select(view.tab_page.main_index())
+            .highlight_style(
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .padding(" ", " ")
+            .divider("|")
+    };
     frame.render_widget(tabs, tabs_area);
 }
 
@@ -267,7 +338,7 @@ fn render_table<const N: usize>(
         .header(header)
         .block(block)
         .column_spacing(TABLE_COLUMN_SPACING)
-        .row_highlight_style(Style::default().fg(Color::Black).bg(Color::Cyan))
+        .row_highlight_style(selected_style())
         .highlight_symbol("▸ ");
     let mut state = TableState::default();
     if start < end {
@@ -277,6 +348,10 @@ fn render_table<const N: usize>(
 }
 
 const TABLE_COLUMN_SPACING: u16 = 2;
+
+pub(super) fn selected_style() -> Style {
+    Style::default().fg(Color::Black).bg(Color::Cyan)
+}
 
 fn visible_row_range(total: usize, selected: usize, height: u16) -> (usize, usize) {
     if total == 0 || height == 0 {
@@ -328,7 +403,8 @@ fn marquee_slice(text: &str, width: usize, offset: usize) -> String {
     let mut out_width = 0usize;
     for ch in text.chars() {
         let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if position < offset {
+        let leading_combining = out_width == 0 && offset > 0 && char_width == 0;
+        if position < offset || leading_combining {
             position += char_width;
             continue;
         }
@@ -400,9 +476,37 @@ fn render_footer(
         if left_width + right_width + 2 <= total {
             spans.push(Span::raw(" ".repeat(total - left_width - right_width)));
             spans.push(Span::styled(message, Style::default().fg(color)));
+        } else if right_width + 2 <= total {
+            let left_budget = total - right_width - 2;
+            let used = truncate_spans(&mut spans, left_budget);
+            spans.push(Span::raw(" ".repeat(total - used - right_width)));
+            spans.push(Span::styled(message, Style::default().fg(color)));
         }
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn truncate_spans(spans: &mut Vec<Span<'static>>, max_width: usize) -> usize {
+    let mut used = 0usize;
+    let mut out = Vec::new();
+    for span in spans.drain(..) {
+        if used >= max_width {
+            break;
+        }
+        let remaining = max_width - used;
+        let text = span.content.into_owned();
+        let width = UnicodeWidthStr::width(text.as_str());
+        if width <= remaining {
+            used += width;
+            out.push(Span::styled(text, span.style));
+        } else {
+            let truncated = truncate_to_width(&text, remaining);
+            used += UnicodeWidthStr::width(truncated.as_str());
+            out.push(Span::styled(truncated, span.style));
+        }
+    }
+    *spans = out;
+    used
 }
 
 fn footer_hint_spans(text: &Text, palette: Palette) -> Vec<Span<'static>> {
@@ -422,19 +526,25 @@ fn footer_hint_spans(text: &Text, palette: Palette) -> Vec<Span<'static>> {
 }
 
 fn truncate_to_width(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     if UnicodeWidthStr::width(text) <= max {
         return text.to_string();
     }
+    let limit = max.saturating_sub(1);
     let mut out = String::new();
     let mut width = 0;
     for ch in text.chars() {
         let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if width + char_width >= max {
-            out.push('…');
+        if width + char_width > limit {
             break;
         }
         out.push(ch);
         width += char_width;
+    }
+    if width < max {
+        out.push('…');
     }
     out
 }

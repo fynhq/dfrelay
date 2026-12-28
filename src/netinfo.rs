@@ -7,6 +7,9 @@ use reqwest::Proxy;
 
 const MAX_IP_RESPONSE_BYTES: usize = 64 * 1024;
 
+static PROXY_CLIENT: std::sync::OnceLock<std::sync::Mutex<Option<(String, reqwest::Client)>>> =
+    std::sync::OnceLock::new();
+
 #[derive(Debug, thiserror::Error)]
 pub enum NetInfoError {
     #[error("request failed: {0}")]
@@ -189,19 +192,45 @@ pub fn local_proxy_url_with_auth(port: u16, username: &str, password: &str) -> S
 }
 
 pub async fn fetch_proxy_ip(url: &str, proxy_url: &str) -> Result<String, NetInfoError> {
-    let proxy = Proxy::all(proxy_url).map_err(|err| NetInfoError::InvalidProxy(err.to_string()))?;
+    let client = proxy_client(proxy_url)?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|err| NetInfoError::Request(err.without_url()))?;
+    read_proxy_ip_response(response).await
+}
+
+fn proxy_client(proxy_url: &str) -> Result<reqwest::Client, NetInfoError> {
+    let cache = PROXY_CLIENT.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((cached_url, client)) = guard.as_ref() {
+        if cached_url == proxy_url {
+            return Ok(client.clone());
+        }
+    }
+    // SECURITY: never include the proxy URL in errors; it may carry LAN credentials.
+    let proxy = Proxy::all(proxy_url)
+        .map_err(|_| NetInfoError::InvalidProxy("invalid local proxy URL".to_string()))?;
     let client = reqwest::Client::builder()
         .proxy(proxy)
         .timeout(Duration::from_secs(8))
-        .build()?;
-    let response = client.get(url).send().await?;
-    read_proxy_ip_response(response).await
+        .build()
+        .map_err(NetInfoError::Request)?;
+    *guard = Some((proxy_url.to_string(), client.clone()));
+    Ok(client)
 }
 
 async fn read_proxy_ip_response(mut response: reqwest::Response) -> Result<String, NetInfoError> {
     ensure_success(response.status())?;
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| NetInfoError::Request(err.without_url()))?
+    {
         if bytes.len().saturating_add(chunk.len()) > MAX_IP_RESPONSE_BYTES {
             return Err(NetInfoError::InvalidIp);
         }

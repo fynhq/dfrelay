@@ -283,9 +283,6 @@ impl App {
             }
             return;
         }
-        if self.proxy_runtime.proxy.is_none() {
-            return;
-        }
         self.selection_state.pending_selection = None;
         self.request_metrics_refresh();
         let label = self.text().msg_auto_enabled.to_string();

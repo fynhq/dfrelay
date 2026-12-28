@@ -809,6 +809,7 @@ async fn recovery_confirm_probe_recovers_when_original_node_responds() {
     attempt.id = 22;
     let generation = attempt.generation;
     app.health.recovery_attempt = Some(attempt);
+    app.health.last_proxies_at = Some(Instant::now());
 
     app.handle_event(AppEvent::RecoveryConfirmProbe {
         attempt: 22,
@@ -863,6 +864,7 @@ async fn recovery_confirm_probe_commits_a_healthy_switch() {
     attempt.id = 23;
     let generation = attempt.generation;
     app.health.recovery_attempt = Some(attempt);
+    app.health.last_proxies_at = Some(Instant::now());
 
     app.handle_event(AppEvent::RecoveryConfirmProbe {
         attempt: 23,

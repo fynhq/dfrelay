@@ -63,7 +63,6 @@ pub(super) fn render_help(frame: &mut Frame, view: &View, area: ratatui::layout:
     let offset = view.help_scroll.min(max_scroll);
     let paragraph = Paragraph::new(lines)
         .block(titled_block(text.help_title))
-        .wrap(Wrap { trim: false })
         .scroll((offset as u16, 0));
     frame.render_widget(paragraph, area);
 }

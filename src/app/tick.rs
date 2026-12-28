@@ -138,7 +138,7 @@ impl App {
                 .is_some_and(|at| Instant::now() >= at)
         {
             self.proxy_runtime.restart_at = None;
-            if self.start_proxy().is_err() {
+            if self.start_proxy_quiet().is_err() {
                 self.schedule_restart();
             }
             changed = true;
@@ -146,6 +146,10 @@ impl App {
         if self.selection_state.pending_auto_start || !self.selection_state.pending_start.is_empty()
         {
             self.retry_pending_start();
+        }
+        if self.has_viewer() {
+            // Tick-driven helpers above can mutate toasts, errors, pages and restart state.
+            changed = true;
         }
         self.logger.flush_async();
         changed

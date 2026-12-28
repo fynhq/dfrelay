@@ -123,7 +123,7 @@ impl App {
             return;
         };
         let url = form.url.trim_start_end();
-        if !(url.starts_with("https://") || url.starts_with("http://")) {
+        if !crate::config::valid_subscription_url(&url) {
             self.set_edit_error(self.text().subscription_form_invalid_url.to_string());
             return;
         }
@@ -131,12 +131,18 @@ impl App {
         if name.is_empty() {
             name = default_subscription_name(&url);
         }
-        let id = form.editing_id.clone().unwrap_or_else(|| {
-            let mut bytes = [0u8; 8];
-            let rng = ring::rand::SystemRandom::new();
-            rng.fill(&mut bytes).expect("system RNG");
-            format!("s-{:016x}", u64::from_le_bytes(bytes))
-        });
+        let id = match form.editing_id.clone() {
+            Some(id) => id,
+            None => {
+                let mut bytes = [0u8; 8];
+                let rng = ring::rand::SystemRandom::new();
+                if rng.fill(&mut bytes).is_err() {
+                    self.set_edit_error(self.text().msg_random_failed.to_string());
+                    return;
+                }
+                format!("s-{:016x}", u64::from_le_bytes(bytes))
+            }
+        };
         let previous = self
             .config
             .subscriptions
@@ -313,6 +319,10 @@ impl App {
         let username = form.username.trim_start_end();
         if username.contains(':') {
             self.set_edit_error(self.text().settings_invalid_username.to_string());
+            return;
+        }
+        if username.is_empty() != form.password.value.is_empty() {
+            self.set_edit_error(self.text().settings_invalid_auth.to_string());
             return;
         }
         let mut config = self.config.clone();

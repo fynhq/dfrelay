@@ -19,29 +19,71 @@ pub const DEFAULT_DNS_SERVERS: [&str; 2] = ["1.1.1.1", "8.8.8.8"];
 const DEFAULT_PROXY_IP_V4_URL: &str = "https://api.ipify.org";
 const DEFAULT_PROXY_IP_V6_URL: &str = "https://api6.ipify.org";
 
+const MAX_DURATION_SECS: f64 = 365.0 * 24.0 * 3600.0;
+
 pub(crate) fn is_go_duration(value: &str) -> bool {
     let mut rest = value.trim();
     if rest.is_empty() {
         return false;
     }
+    let mut total_secs = 0.0f64;
     while !rest.is_empty() {
         let number_len = rest
             .find(|ch: char| !ch.is_ascii_digit() && ch != '.')
             .unwrap_or(rest.len());
         let number = &rest[..number_len];
-        if number_len == 0 || number.ends_with('.') || number.parse::<f64>().is_err() {
+        if number_len == 0 || number.ends_with('.') {
             return false;
         }
-        rest = &rest[number_len..];
-        let Some(unit) = ["ns", "us", "µs", "μs", "ms", "s", "m", "h"]
-            .iter()
-            .find(|unit| rest.starts_with(**unit))
-        else {
+        let Ok(number) = number.parse::<f64>() else {
             return false;
         };
+        rest = &rest[number_len..];
+        let Some((unit, factor)) = [
+            ("ns", 1e-9),
+            ("us", 1e-6),
+            ("µs", 1e-6),
+            ("μs", 1e-6),
+            ("ms", 1e-3),
+            ("s", 1.0),
+            ("m", 60.0),
+            ("h", 3600.0),
+        ]
+        .into_iter()
+        .find(|(unit, _)| rest.starts_with(unit)) else {
+            return false;
+        };
+        total_secs += number * factor;
         rest = &rest[unit.len()..];
     }
-    true
+    total_secs.is_finite() && total_secs > 0.0 && total_secs <= MAX_DURATION_SECS
+}
+
+/// Validates a subscription URL (http/https, explicit host, no embedded credentials).
+pub(crate) fn valid_subscription_url(value: &str) -> bool {
+    if value.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(value) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https")
+        && parsed.host_str().is_some_and(|host| !host.is_empty())
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+}
+
+fn valid_https_url(value: &str) -> bool {
+    if value.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(value) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed.host_str().is_some_and(|host| !host.is_empty())
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
 }
 
 pub fn probe_targets(test_url: &str) -> Vec<String> {
@@ -184,7 +226,7 @@ impl Config {
                     .to_string(),
             );
         }
-        if !self.test_url.starts_with("https://") {
+        if !valid_https_url(&self.test_url) {
             self.test_url = DEFAULT_TEST_URL.to_string();
             warnings.push("test URL must be https; reset to default".to_string());
         }
@@ -223,11 +265,12 @@ impl Config {
             self.proxy_ip_v6_url = DEFAULT_PROXY_IP_V6_URL.to_string();
             warnings.push("proxy IP v6 URL must be http(s); reset to default".to_string());
         }
+        for subscription in &mut self.subscriptions {
+            subscription.url = subscription.url.trim().to_string();
+        }
         let before = self.subscriptions.len();
-        self.subscriptions.retain(|s| {
-            !s.url.trim().is_empty()
-                && (s.url.starts_with("https://") || s.url.starts_with("http://"))
-        });
+        self.subscriptions
+            .retain(|s| valid_subscription_url(&s.url));
         if self.subscriptions.len() != before {
             warnings.push("subscriptions with invalid URLs were removed".to_string());
         }
@@ -646,11 +689,33 @@ mod tests {
     }
 
     #[test]
+    fn subscription_urls_require_valid_hosts_without_embedded_credentials() {
+        for value in [
+            "https://example.com/sub?token=abc",
+            "http://example.com:8080/sub",
+            "https://[2001:db8::1]/sub",
+        ] {
+            assert!(valid_subscription_url(value), "{value}");
+        }
+        for value in [
+            "https://",
+            "https://example.com/has space",
+            "https://user:pass@example.com/sub",
+            "ftp://example.com/sub",
+            "not a url",
+        ] {
+            assert!(!valid_subscription_url(value), "{value}");
+        }
+    }
+
+    #[test]
     fn go_duration_validation_accepts_sing_box_values() {
-        for value in ["0s", "300ms", "3m", "1h30m", "1.5h", ".5s", "20µs", "20μs"] {
+        for value in ["300ms", "3m", "1h30m", "1.5h", ".5s", "20µs", "20μs"] {
             assert!(is_go_duration(value), "{value}");
         }
-        for value in ["", "3", "3x", "-3s", "1.2.3s", "1.s", "3m 1s", "h"] {
+        for value in [
+            "", "0s", "0ms", "3", "3x", "-3s", "1.2.3s", "1.s", "3m 1s", "h",
+        ] {
             assert!(!is_go_duration(value), "{value}");
         }
     }

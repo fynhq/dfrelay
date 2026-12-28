@@ -145,11 +145,17 @@ fn main() -> anyhow::Result<()> {
         return runtime.block_on(service_command(&paths, *action));
     }
     // Service launchers may strip the locale environment; `serve` keeps the English fallback.
-    let created_language = match &cli.command {
-        Some(Command::Serve) => Lang::En,
-        _ => Lang::from_env(),
+    // Lifecycle commands never load or rewrite the config file.
+    let needs_config = matches!(cli.command, None | Some(Command::Serve));
+    let (config, warnings) = if needs_config {
+        let created_language = match &cli.command {
+            Some(Command::Serve) => Lang::En,
+            _ => Lang::from_env(),
+        };
+        Config::load_or_default(&paths.config_file, created_language)
+    } else {
+        (Config::default(), Vec::new())
     };
-    let (config, warnings) = Config::load_or_default(&paths.config_file, created_language);
     let logger = Logger::new(
         &paths.logs_dir,
         config.app_log_level,
@@ -178,7 +184,7 @@ async fn run_with_config(
         Some(RuntimeCommand::Start) => return start_daemon(&cli, &paths).await,
         Some(RuntimeCommand::Stop) => return stop_daemon(&paths).await,
         Some(RuntimeCommand::Restart) => return restart_daemon(&cli, &paths).await,
-        Some(RuntimeCommand::Status { json }) => return print_status(&paths, json).await,
+        Some(RuntimeCommand::Status { json }) => return print_status(&paths, json, &logger).await,
         Some(RuntimeCommand::Serve) => return serve(config, paths, logger).await,
         None => {}
     }
@@ -192,7 +198,9 @@ async fn run_with_config(
     }
     install_panic_hook();
     logger.app(LogLevel::Info, "TUI client attached");
-    client::run(socket, config.language).await
+    let result = client::run(socket, config.language).await;
+    logger.flush();
+    result
 }
 
 fn current_thread_runtime() -> std::io::Result<tokio::runtime::Runtime> {
@@ -290,20 +298,16 @@ async fn start_daemon(cli: &Cli, paths: &Paths) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    if let Some(marker) = service_marker(paths)? {
-        let identity = service_identity(marker)?;
-        let wait_context = format!(
-            "DFRelay service {} did not expose its control socket; try `dfr restart`",
-            identity.summary()
-        );
-        return start_marked_service(
-            &socket,
-            identity,
-            ServiceAction::Start,
-            "start",
-            wait_context,
-        )
-        .await;
+    if start_marked_service_if_marked(
+        paths,
+        &socket,
+        ServiceAction::Start,
+        "start",
+        "did not expose its control socket; try `dfr restart`",
+    )
+    .await?
+    {
+        return Ok(());
     }
 
     spawn_daemon_and_report(cli, paths, "DFRelay started; run `dfr` to attach.").await
@@ -416,20 +420,16 @@ async fn restart_daemon(cli: &Cli, paths: &Paths) -> anyhow::Result<()> {
             .await;
     }
 
-    if let Some(marker) = service_marker(paths)? {
-        let identity = service_identity(marker)?;
-        let wait_context = format!(
-            "DFRelay service {} did not start; check the service manager",
-            identity.summary()
-        );
-        return start_marked_service(
-            &socket,
-            identity,
-            ServiceAction::Restart,
-            "restart",
-            wait_context,
-        )
-        .await;
+    if start_marked_service_if_marked(
+        paths,
+        &socket,
+        ServiceAction::Restart,
+        "restart",
+        "did not start; check the service manager",
+    )
+    .await?
+    {
+        return Ok(());
     }
 
     spawn_daemon_and_report(cli, paths, "DFRelay started; run `dfr` to attach.").await
@@ -553,7 +553,7 @@ fn status_exit_code(status: &DaemonStatus) -> i32 {
     }
 }
 
-async fn print_status(paths: &Paths, json: bool) -> anyhow::Result<()> {
+async fn print_status(paths: &Paths, json: bool, logger: &Logger) -> anyhow::Result<()> {
     let socket = paths.control_socket();
     if !ipc::daemon_is_running(&socket).await {
         if json {
@@ -569,6 +569,7 @@ async fn print_status(paths: &Paths, json: bool) -> anyhow::Result<()> {
         } else {
             println!("DFRelay daemon: not running");
         }
+        logger.flush();
         std::process::exit(2);
     }
     let status = ipc::control_status(&socket)
@@ -619,6 +620,7 @@ async fn print_status(paths: &Paths, json: bool) -> anyhow::Result<()> {
             );
         }
     }
+    logger.flush();
     std::process::exit(status_exit_code(&status));
 }
 
@@ -667,6 +669,22 @@ where
         }
         tokio::time::sleep(interval).await;
     }
+}
+
+async fn start_marked_service_if_marked(
+    paths: &Paths,
+    socket: &Path,
+    action: ServiceAction,
+    verb: &str,
+    failure: &str,
+) -> anyhow::Result<bool> {
+    let Some(marker) = service_marker(paths)? else {
+        return Ok(false);
+    };
+    let identity = service_identity(marker)?;
+    let wait_context = format!("DFRelay service {} {failure}", identity.summary());
+    start_marked_service(socket, identity, action, verb, wait_context).await?;
+    Ok(true)
 }
 
 async fn start_marked_service(

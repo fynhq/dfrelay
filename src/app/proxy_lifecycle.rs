@@ -3,6 +3,14 @@ use super::*;
 
 impl App {
     pub(super) fn start_proxy(&mut self) -> Result<(), String> {
+        self.start_proxy_with_hint(true)
+    }
+
+    pub(super) fn start_proxy_quiet(&mut self) -> Result<(), String> {
+        self.start_proxy_with_hint(false)
+    }
+
+    fn start_proxy_with_hint(&mut self, ui_hint: bool) -> Result<(), String> {
         if matches!(
             self.proxy_runtime.status,
             ProxyStatus::Failed | ProxyStatus::Stopped
@@ -16,7 +24,7 @@ impl App {
         }
         let plan = self.current_start_plan();
         let fallback = self.safe_fallback_plan(&plan);
-        self.start_proxy_with_plan(plan, fallback)
+        self.start_proxy_with_plan_hint(plan, fallback, ui_hint)
     }
 
     pub(super) fn promote_latest_cache_after_lkg_failure(&mut self) -> bool {
@@ -68,17 +76,30 @@ impl App {
         plan: StartPlan,
         fallback: Option<StartPlan>,
     ) -> Result<(), String> {
+        self.start_proxy_with_plan_hint(plan, fallback, true)
+    }
+
+    fn start_proxy_with_plan_hint(
+        &mut self,
+        plan: StartPlan,
+        fallback: Option<StartPlan>,
+        ui_hint: bool,
+    ) -> Result<(), String> {
         if self.proxy_busy() {
             return Err(self.text().msg_proxy_busy.to_string());
         }
         if self.binary_manager.locate().is_none() {
-            self.open_setup_overlay();
+            if ui_hint {
+                self.open_setup_overlay();
+            }
             self.ui_state.last_error = Some(self.text().msg_singbox_missing.to_string());
             return Err(self.text().msg_singbox_missing.to_string());
         }
         if plan.nodes.is_empty() {
             self.ui_state.last_error = Some(self.text().no_nodes.to_string());
-            self.switch_page(Page::Subscriptions);
+            if ui_hint {
+                self.switch_page(Page::Subscriptions);
+            }
             return Err(self.text().no_nodes.to_string());
         }
         let filtered = if plan.emergency_all {

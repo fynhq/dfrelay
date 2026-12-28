@@ -52,7 +52,7 @@ impl NodeQuality {
     fn score(&self, measured_delay: Option<u64>) -> f64 {
         let base = measured_delay
             .map(|delay| delay as f64)
-            .or_else(|| (self.samples > 0).then_some(self.ewma_delay))
+            .or_else(|| (self.samples > 0 && self.ewma_delay > 0.0).then_some(self.ewma_delay))
             .unwrap_or(UNKNOWN_SCORE_MS);
         base + self.jitter * JITTER_WEIGHT
             + (1.0 - self.reliability) * FAILURE_PENALTY_MS
@@ -147,6 +147,15 @@ mod tests {
         let book = QualityBook::default();
         assert_eq!(book.score("n1", Some(42)), 42.0);
         assert_eq!(book.score("n1", None), UNKNOWN_SCORE_MS);
+    }
+
+    #[test]
+    fn failure_only_nodes_are_not_scored_as_zero_delay() {
+        let mut book = QualityBook::default();
+        book.record_failure("n1");
+        let score = book.score("n1", None);
+        assert!(score > UNKNOWN_SCORE_MS - 600.0, "{score}");
+        assert!(score > 300.0, "{score}");
     }
 
     #[test]

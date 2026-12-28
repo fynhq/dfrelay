@@ -121,6 +121,7 @@ impl App {
         self.metrics_state
             .viewer_active
             .store(false, Ordering::Relaxed);
+        self.last_published_view = None;
     }
 
     pub(super) fn switch_page(&mut self, page: Page) {

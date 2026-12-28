@@ -115,7 +115,7 @@ impl App {
         if self.setup_busy() {
             return;
         }
-        match self.start_proxy() {
+        match self.start_proxy_quiet() {
             Ok(()) => {
                 self.selection_state.pending_auto_start = false;
             }

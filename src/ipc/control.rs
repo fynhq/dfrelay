@@ -107,11 +107,41 @@ async fn read_control_response<T>(
     }
 }
 
+async fn send_then_read<T>(
+    lines: &mut tokio::io::Lines<BufReader<OwnedReadHalf>>,
+    write_half: &mut OwnedWriteHalf,
+    message: &ClientMsg,
+    timeout: Duration,
+    timeout_message: &'static str,
+    closed_message: &'static str,
+    select: impl FnMut(ServerMsg) -> Option<T>,
+) -> io::Result<T> {
+    if let Err(send_err) = send(write_half, message).await {
+        // An incompatible daemon replies and closes before reading the second
+        // message; surface that reply when it is already buffered.
+        return match read_control_response(
+            lines,
+            Duration::from_millis(500),
+            timeout_message,
+            closed_message,
+            select,
+        )
+        .await
+        {
+            Ok(value) => Ok(value),
+            Err(read_err) if protocol_mismatch(&read_err).is_some() => Err(read_err),
+            Err(_) => Err(send_err),
+        };
+    }
+    read_control_response(lines, timeout, timeout_message, closed_message, select).await
+}
+
 pub async fn control_start(socket: &Path) -> io::Result<Ack> {
     let (mut lines, mut write_half) = open_control(socket, PROTOCOL_VERSION).await?;
-    send(&mut write_half, &ClientMsg::StartProxy).await?;
-    read_control_response(
+    send_then_read(
         &mut lines,
+        &mut write_half,
+        &ClientMsg::StartProxy,
         CONTROL_TIMEOUT,
         "daemon did not answer",
         "daemon closed the control connection",
@@ -125,9 +155,10 @@ pub async fn control_start(socket: &Path) -> io::Result<Ack> {
 
 pub async fn control_status(socket: &Path) -> io::Result<DaemonStatus> {
     let (mut lines, mut write_half) = open_control(socket, PROTOCOL_VERSION).await?;
-    send(&mut write_half, &ClientMsg::Status).await?;
-    read_control_response(
+    send_then_read(
         &mut lines,
+        &mut write_half,
+        &ClientMsg::Status,
         STATUS_TIMEOUT,
         "daemon did not answer status",
         "daemon closed the control connection",
@@ -141,9 +172,10 @@ pub async fn control_status(socket: &Path) -> io::Result<DaemonStatus> {
 
 pub async fn control_shutdown(socket: &Path) -> io::Result<()> {
     let (mut lines, mut write_half) = open_control(socket, PROTOCOL_VERSION).await?;
-    send(&mut write_half, &ClientMsg::Shutdown).await?;
-    read_control_response(
+    send_then_read(
         &mut lines,
+        &mut write_half,
+        &ClientMsg::Shutdown,
         CONTROL_TIMEOUT,
         "daemon did not acknowledge shutdown",
         "daemon closed the control connection before acknowledging shutdown",
@@ -175,9 +207,10 @@ pub async fn shutdown_incompatible(socket: &Path, daemon_protocol: u32) -> io::R
         ));
     }
     let (mut lines, mut write_half) = open_control(socket, daemon_protocol).await?;
-    send(&mut write_half, &ClientMsg::Shutdown).await?;
-    read_control_response(
+    send_then_read(
         &mut lines,
+        &mut write_half,
+        &ClientMsg::Shutdown,
         OUTDATED_SHUTDOWN_TIMEOUT,
         "outdated daemon did not acknowledge shutdown",
         "outdated daemon closed the control connection before acknowledging shutdown",

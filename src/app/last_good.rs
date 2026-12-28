@@ -136,6 +136,7 @@ impl super::App {
         if snapshot.subscriptions.is_empty() {
             let _ = std::fs::remove_file(&path);
             self.last_good = LastGoodState::default();
+            self.startup_lkg_active = false;
             self.logger.app(
                 crate::logging::LogLevel::Info,
                 "last-known-good removed because its subscriptions are no longer enabled",
@@ -160,6 +161,26 @@ impl super::App {
                     .map(|source| source.nodes.len())
                     .sum();
                 self.last_good.last_error = None;
+                if self.startup_lkg_active {
+                    let allowed: HashSet<&str> = self
+                        .last_good
+                        .sources
+                        .iter()
+                        .flat_map(|source| source.nodes.iter().map(|node| node.tag.as_str()))
+                        .collect();
+                    let before = self.metrics_state.nodes.len();
+                    self.metrics_state
+                        .nodes
+                        .retain(|node| allowed.contains(node.tag.as_str()));
+                    if self.metrics_state.nodes.len() != before {
+                        self.prune_node_state();
+                        self.ui_state.selected = self
+                            .ui_state
+                            .selected
+                            .min(self.max_selection_for(self.ui_state.page).saturating_sub(1));
+                        self.sort_nodes_if_visible();
+                    }
+                }
                 self.logger.app(
                     crate::logging::LogLevel::Info,
                     "last-known-good pruned after subscription changes",

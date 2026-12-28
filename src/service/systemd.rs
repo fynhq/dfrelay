@@ -26,8 +26,13 @@ pub(super) fn systemctl_path() -> Result<PathBuf, ServiceError> {
             return Ok(PathBuf::from(path));
         }
     }
+    if std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join("systemctl").is_file()))
+    {
+        return Ok(PathBuf::from("systemctl"));
+    }
     Err(ServiceError::Command(
-        "systemctl was not found in /usr/bin or /bin".into(),
+        "systemctl was not found in /usr/bin, /bin, or PATH".into(),
     ))
 }
 
@@ -62,7 +67,7 @@ pub(super) fn probe_systemd(identity: &ServiceIdentity) -> Result<ProbeState, Se
     }
     let active = matches!(
         active_state.as_deref(),
-        Some("active" | "activating" | "reloading")
+        Some("active" | "activating" | "reloading" | "deactivating")
     );
     if active {
         Ok(ProbeState::Running {

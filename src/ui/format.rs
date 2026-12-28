@@ -1,4 +1,4 @@
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 pub(super) fn wrap_help_text(text: &str, width: usize) -> Vec<String> {
     if text.trim().is_empty() {
@@ -19,12 +19,18 @@ fn wrap_text(text: &str, width: usize, keep_indent: bool) -> Vec<String> {
             lines.push(String::new());
             continue;
         }
-        let indent: String = if keep_indent {
-            raw.chars().take_while(|ch| *ch == ' ').collect()
-        } else {
-            String::new()
-        };
-        let indent_width = UnicodeWidthStr::width(indent.as_str());
+        let mut indent = String::new();
+        let mut indent_width = 0usize;
+        if keep_indent {
+            for ch in raw.chars().take_while(|ch| *ch == ' ') {
+                let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+                if indent_width + char_width >= width {
+                    break;
+                }
+                indent.push(ch);
+                indent_width += char_width;
+            }
+        }
         let mut current = String::new();
         let mut current_width = 0;
         for ch in raw.chars() {
@@ -59,7 +65,10 @@ pub(super) fn format_bytes(bytes: u64) -> String {
 }
 
 fn format_units(value: f64, suffix: &str) -> String {
-    if value < 1024.0 {
+    if !value.is_finite() || value <= 0.0 {
+        return format!("0 B{suffix}");
+    }
+    if value < 1024.0 && value.round() < 1024.0 {
         return format!("{value:.0} B{suffix}");
     }
     const UNITS: [&str; 4] = ["K", "M", "G", "T"];

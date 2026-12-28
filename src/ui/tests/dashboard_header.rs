@@ -323,6 +323,37 @@ async fn toast_replaces_the_header_slogan() {
 }
 
 #[tokio::test]
+async fn tabs_and_network_fit_at_sixty_columns_in_every_language() {
+    for lang in Lang::ALL {
+        let (app, _dir) = test_app(lang).await;
+        let view = app.view();
+        let rows = rendered_rows(&view, 60, 16);
+        let tabs_row: String = rows[4].iter().map(|cell| cell.as_str()).collect();
+        for page in MAIN_PAGES {
+            let title = page.title(lang.text());
+            let compact: String = title.chars().filter(|ch| !ch.is_whitespace()).collect();
+            let row_compact: String = tabs_row.chars().filter(|ch| !ch.is_whitespace()).collect();
+            assert!(
+                row_compact.contains(&compact),
+                "{lang:?}: missing tab {title:?} in {tabs_row:?}"
+            );
+        }
+        let summary: String = rows[2].iter().map(|cell| cell.as_str()).collect();
+        let summary_compact: String = summary.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let network_compact: String = lang
+            .text()
+            .network
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        assert!(
+            summary_compact.contains(&network_compact),
+            "{lang:?}: summary {summary:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn header_shows_the_slogan_on_the_right() {
     let (app, _dir) = test_app(Lang::Zh).await;
     let content: String = rendered(&app, 30)
