@@ -1,9 +1,12 @@
 name: CI
 
 # Validation only. Release packaging and publishing are handled separately.
+# Pushes are validated on dev only; the same SHA is fast-forwarded to main
+# after all required checks pass, and GitHub reuses the SHA-scoped results.
 
 on:
   push:
+    branches: [dev]
   pull_request:
 
 permissions:

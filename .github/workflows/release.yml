@@ -86,6 +86,12 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Validated $tag (version $version)."
 
+      - name: Check tag message public surface
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: python3 .github/scripts/check_public_surface.py --tag "$TAG"
+
   test:
     name: Quality gate
     needs: prepare
